@@ -3,6 +3,8 @@
 > **纯前端、零服务器的外语与双语轻小说沉浸式打字阅读学习应用**  
 > *Zero-server, zero-build pure frontend web app for practicing foreign-language typing (English-first, with native bilingual light novel support), ready for GitHub Pages.*
 
+🌐 **在线使用（GitHub Pages）**：**[https://lamerh.github.io/bilingual-type/](https://lamerh.github.io/bilingual-type/)**
+
 ---
 
 ## 核心特性
