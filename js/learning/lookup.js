@@ -9,7 +9,7 @@ import { findVocabByTerm, getAllVocab, getDictCache, putDictCache, saveVocabItem
 import { store } from '../store.js';
 import { escapeHtml, showToast, uid } from '../utils.js';
 import { isAiConfigured, streamContextExplain } from './ai.js';
-import { lookupLocalEnZh } from './local-dict.js';
+import { lookupLocalEnZhAll } from './local-dict.js';
 import { tts } from './tts.js';
 
 let activeAbort = null;
@@ -105,9 +105,9 @@ export async function openLookupPopover({
 
   let state = {
     phonetic: '',
+    entries: [],       // [{ lemma, phonetic, zh, relation, kind }]
     zh: '',
     zhSource: '',
-    lemmaNote: '',
     aiText: '',
     aiLoading: false,
     aiError: '',
@@ -115,19 +115,25 @@ export async function openLookupPopover({
     onlineLoading: false,
   };
 
-  // Tier 1: Instant 0ms local sharded offline ECDICT EN-ZH dictionary
+  // Tier 1: Instant 0ms local sharded offline ECDICT EN-ZH dictionary (multi-entry homograph & lemma aware!)
   if (isSingleEnglishWord) {
-    const localHit = await lookupLocalEnZh(cleanTerm);
-    if (localHit) {
-      state.zh = localHit.zh;
+    const localHits = await lookupLocalEnZhAll(cleanTerm);
+    if (localHits.length) {
+      state.entries = localHits;
       state.zhSource = '本地离线英汉词库 (ECDICT) · 0ms';
-      if (localHit.phonetic) {
-        const p = localHit.phonetic.trim();
-        state.phonetic = p.startsWith('/') ? p : `/${p}/`;
+      // Prefer exact word phonetic if present, otherwise primary lemma's phonetic
+      const exactHit = localHits.find((h) => h.lemma === normKey && h.phonetic);
+      const rawPh = (exactHit?.phonetic || localHits[0].phonetic || '').trim();
+      if (rawPh) {
+        state.phonetic = rawPh.startsWith('/') ? rawPh : `/${rawPh}/`;
       }
-      if (localHit.matchedLemma && localHit.matchedLemma !== normKey) {
-        state.lemmaNote = `词形还原: ${localHit.matchedLemma}`;
-      }
+      // Build concise combined summary string for quick vocab saving
+      state.zh = localHits
+        .map((h) => {
+          const prefix = h.lemma !== normKey ? `[${h.lemma}${h.relation ? `·${h.relation}` : ''}] ` : (h.relation ? `[${h.relation}] ` : '');
+          return prefix + h.zh.replace(/\n+/g, '；');
+        })
+        .join(' ｜ ');
     }
   }
 
@@ -142,24 +148,55 @@ export async function openLookupPopover({
   }
 
   const renderPop = () => {
-    const zhLinesHtml = state.zh
-      ? state.zh
-          .split(/\n+/)
-          .filter(Boolean)
-          .map((line) => `<div>${escapeHtml(line)}</div>`)
-          .join('')
-      : '';
-
-    const zhHtml = state.zh
-      ? `
+    let zhHtml = '';
+    if (state.entries.length > 0) {
+      const blocksHtml = state.entries
+        .map((h, idx) => {
+          const isLemma = h.lemma !== normKey;
+          const badge = isLemma
+            ? `<span class="lookup-lemma-badge">${escapeHtml(h.lemma)}${h.relation ? ` · ${escapeHtml(h.relation)}` : ''}</span>`
+            : h.relation
+              ? `<span class="lookup-lemma-badge secondary">${escapeHtml(h.relation)}</span>`
+              : '';
+          const ph = isLemma && h.phonetic
+            ? `<span class="lookup-mini-ph">/${escapeHtml(h.phonetic.replace(/^\/|\/$/g, ''))}/</span>`
+            : '';
+          const lines = h.zh
+            .split(/\n+/)
+            .filter(Boolean)
+            .map((line) => `<div>${escapeHtml(line)}</div>`)
+            .join('');
+          return `
+            <div class="lookup-entry ${idx > 0 ? 'secondary' : ''}">
+              ${badge || ph ? `<div class="lookup-entry-head">${badge}${ph}</div>` : ''}
+              ${lines}
+            </div>
+          `;
+        })
+        .join('');
+      zhHtml = `
+        <div class="lookup-trans-box">
+          ${blocksHtml}
+          <div class="lookup-source-tag">${escapeHtml(state.zhSource)}</div>
+        </div>
+      `;
+    } else if (state.zh) {
+      const zhLinesHtml = state.zh
+        .split(/\n+/)
+        .filter(Boolean)
+        .map((line) => `<div>${escapeHtml(line)}</div>`)
+        .join('');
+      zhHtml = `
         <div class="lookup-trans-box">
           ${zhLinesHtml}
-          <div class="lookup-source-tag">${escapeHtml(state.zhSource)}${state.lemmaNote ? ` · ${escapeHtml(state.lemmaNote)}` : ''}</div>
+          <div class="lookup-source-tag">${escapeHtml(state.zhSource)}</div>
         </div>
-      `
-      : state.onlineLoading
-        ? `<div class="lookup-trans-box" style="opacity:0.75;">正在查询在线翻译…</div>`
-        : `<div class="lookup-trans-box" style="opacity:0.75;">本地词库未收录该短语/生僻词，可点击下方「AI 语境精讲」获取精准释义。</div>`;
+      `;
+    } else if (state.onlineLoading) {
+      zhHtml = `<div class="lookup-trans-box" style="opacity:0.75;">正在查询在线翻译…</div>`;
+    } else {
+      zhHtml = `<div class="lookup-trans-box" style="opacity:0.75;">本地词库未收录该短语/生僻词，可点击下方「AI 语境精讲」获取精准释义。</div>`;
+    }
 
     const aiBoxHtml = state.aiText || state.aiLoading || state.aiError
       ? `
