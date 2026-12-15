@@ -1,0 +1,10 @@
+# Local test ebooks & copyrighted assets
+*.epub
+*.zip
+local_samples/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+*.log

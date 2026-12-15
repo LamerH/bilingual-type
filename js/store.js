@@ -1,0 +1,185 @@
+/**
+ * Reactive Settings & App State Store (persisted to localStorage).
+ * API keys are kept strictly in local browser storage and NEVER bundled in source code.
+ */
+
+const SETTINGS_KEY = 'bilingualtype_settings_v1';
+
+export const APP_VERSION = '1.0.0';
+
+export const THEMES = [
+  { id: 'midnight', name: 'Midnight Slate', desc: '深邃夜读 · 默认', bg: '#12151e', surface: '#202536', accent: '#2dd4bf', text: '#c8d3ea' },
+  { id: 'sepia', name: 'Warm Sepia', desc: '羊皮纸护眼日间', bg: '#f6f0e4', surface: '#eee5d3', accent: '#0f766e', text: '#3a3026' },
+  { id: 'evergreen', name: 'Evergreen Dark', desc: '墨绿护眼暗色', bg: '#101916', surface: '#1d2d27', accent: '#34d399', text: '#cee0d7' },
+  { id: 'light', name: 'Pure Light', desc: '极简清爽白昼', bg: '#f8fafc', surface: '#eef2f7', accent: '#0d9488', text: '#1e293b' },
+];
+
+export const AI_PRESETS = {
+  gemini: {
+    id: 'gemini',
+    name: 'Gemini (OpenAI 兼容端点)',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+    model: 'gemini-2.5-flash',
+    hint: '使用 Google AI Studio API Key（推荐模型：gemini-2.5-flash / gemini-2.0-flash）',
+  },
+  deepseek: {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/chat/completions',
+    model: 'deepseek-chat',
+    hint: '使用 DeepSeek 开放平台 API Key（推荐模型：deepseek-chat）',
+  },
+  openai: {
+    id: 'openai',
+    name: 'OpenAI',
+    baseUrl: 'https://api.openai.com/v1/chat/completions',
+    model: 'gpt-4o-mini',
+    hint: '使用 OpenAI API Key（推荐模型：gpt-4o-mini / gpt-4.1-mini）',
+  },
+  ollama: {
+    id: 'ollama',
+    name: '本地 Ollama',
+    baseUrl: 'http://localhost:11434/v1/chat/completions',
+    model: 'qwen2.5:7b',
+    hint: '本地运行需开启 OLLAMA_ORIGINS="*" 允许浏览器跨域，API Key 可留空或填 ollama',
+  },
+  custom: {
+    id: 'custom',
+    name: '自定义 OpenAI 兼容接口',
+    baseUrl: '',
+    model: '',
+    hint: '支持任意兼容 /v1/chat/completions 协议的网关（如 OpenRouter、硅基流动等）',
+  },
+};
+
+export const DEFAULT_SETTINGS = {
+  // Theme
+  theme: 'midnight',
+
+  // Typing Mode
+  typingFont: 'mono',           // 'mono' | 'serif' | 'sans'
+  typingSize: 24,               // px
+  typingLine: 1.78,
+  typingWidth: 760,             // px
+  caretStyle: 'bar',            // 'bar' | 'underline' | 'block'
+  typedStyle: 'dim',            // 'dim' | 'green'
+  stopOnError: false,           // true = must backspace to fix; false = highlight red & allow continue
+  smartPunctuation: true,       // map “”->"", ‘’->'', …->..., —->-, forgiving accents
+  forgiveAccents: true,         // é accepts e
+  requireEnterForNewline: true, // press Enter at paragraph end (false allows Space too)
+  subtitleMode: 'current',      // 'hidden' | 'current' | 'reveal' | 'always'
+  wordsPerPage: 280,            // auto-pagination target words per page (200~400)
+  blurOnUnfocus: true,
+  highlightVocabInText: true,
+
+  // Reading Mode
+  readingFont: 'serif',         // 'serif' | 'sans' | 'mono'
+  readingSize: 19,
+  readingLine: 1.88,
+  readingWidth: 720,
+  readingShowTrans: true,
+  readingShowImages: true,
+
+  // Screen Keyboard
+  showKeyboard: true,
+  keyboardFingerHints: true,
+
+  // Sounds & TTS
+  soundEnabled: true,
+  soundProfile: 'mechanical',   // 'mechanical' | 'typewriter' | 'soft'
+  soundVolume: 0.5,
+  ttsRate: 1.0,
+  ttsVoiceEn: '',
+  ttsVoiceJa: '',
+  ttsAutoSpeakSentence: false,  // speak completed paragraph/sentence automatically
+
+  // Dictionary & AI (BYOK - strictly local)
+  enableOnlineDict: true,
+  aiPreset: 'gemini',
+  aiBaseUrl: AI_PRESETS.gemini.baseUrl,
+  aiModel: AI_PRESETS.gemini.model,
+  aiApiKey: '',
+  aiPrompt:
+    '你是专业的外语与轻小说阅读导师。请结合所给原文句子（及参考译文，如有），简洁精准地解析选中的词或短语：\n1. 当前语境下的最贴切中文释义与词性\n2. 常见搭配或细微语气/轻小说表达 nuances\n3. 若选中为短语或整句，简析核心语法结构\n请控制在 180 字以内，排版清晰。',
+};
+
+class Store extends EventTarget {
+  constructor() {
+    super();
+    this.settings = this._loadSettings();
+    this.runtime = {
+      vocabCount: 0,
+      vocabSet: new Set(), // normalized lowercase terms for O(1) in-text highlighting
+    };
+  }
+
+  _loadSettings() {
+    try {
+      const raw = localStorage.getItem(SETTINGS_KEY);
+      if (!raw) return { ...DEFAULT_SETTINGS };
+      const parsed = JSON.parse(raw);
+      return { ...DEFAULT_SETTINGS, ...parsed };
+    } catch {
+      return { ...DEFAULT_SETTINGS };
+    }
+  }
+
+  saveSettings(patch) {
+    this.settings = { ...this.settings, ...patch };
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings));
+    } catch (e) {
+      console.warn('Failed to persist settings:', e);
+    }
+    this.applyAppearance();
+    this.dispatchEvent(new CustomEvent('settings', { detail: this.settings }));
+  }
+
+  resetSettings() {
+    this.settings = { ...DEFAULT_SETTINGS };
+    localStorage.removeItem(SETTINGS_KEY);
+    this.applyAppearance();
+    this.dispatchEvent(new CustomEvent('settings', { detail: this.settings }));
+  }
+
+  cycleTheme() {
+    const idx = THEMES.findIndex((t) => t.id === this.settings.theme);
+    const next = THEMES[(idx + 1) % THEMES.length];
+    this.saveSettings({ theme: next.id });
+    return next;
+  }
+
+  applyAppearance() {
+    const s = this.settings;
+    const root = document.documentElement;
+    root.setAttribute('data-theme', s.theme || 'midnight');
+
+    const fontMap = {
+      mono: 'var(--font-mono)',
+      serif: 'var(--font-serif)',
+      sans: 'var(--font-sans)',
+    };
+    root.style.setProperty('--typing-font', fontMap[s.typingFont] || 'var(--font-mono)');
+    root.style.setProperty('--typing-size', `${s.typingSize}px`);
+    root.style.setProperty('--typing-line', String(s.typingLine));
+    root.style.setProperty('--typing-width', `${s.typingWidth}px`);
+
+    root.style.setProperty('--reading-font', fontMap[s.readingFont] || 'var(--font-serif)');
+    root.style.setProperty('--reading-size', `${s.readingSize}px`);
+    root.style.setProperty('--reading-line', String(s.readingLine));
+    root.style.setProperty('--reading-width', `${s.readingWidth}px`);
+  }
+
+  setVocabCache(items) {
+    this.runtime.vocabCount = items.length;
+    this.runtime.vocabSet = new Set(items.map((v) => (v.normalized || v.term || '').toLowerCase()));
+    const badge = document.getElementById('nav-vocab-count');
+    if (badge) {
+      badge.textContent = String(items.length);
+      badge.classList.toggle('hidden', items.length === 0);
+    }
+    this.dispatchEvent(new CustomEvent('vocab', { detail: items }));
+  }
+}
+
+export const store = new Store();
