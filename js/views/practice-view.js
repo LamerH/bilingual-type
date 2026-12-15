@@ -23,7 +23,7 @@ import {
 } from '../utils.js';
 
 const SUBTITLE_MODES = [
-  { id: 'hidden', tag: '隐', label: '盲打隐藏（按住 Alt 偷看）' },
+  { id: 'hidden', tag: '隐', label: '盲打隐藏（按住 Tab 偷看）' },
   { id: 'current', tag: '跟', label: '当前段跟随显示' },
   { id: 'reveal', tag: '完', label: '敲完段落后揭晓译文' },
   { id: 'always', tag: '全', label: '全文双语对照' },
@@ -144,11 +144,11 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
         <button type="button" class="rail-btn ${store.settings.showKeyboard ? 'active' : ''}" id="rail-kb" title="显示 / 隐藏屏幕键盘">
           <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="2" y="4.5" width="16" height="11" rx="2"/><path d="M5 8h1M8 8h1M11 8h1M14 8h1M5 11h1M14 11h1M7.5 12.5h5"/></svg>
         </button>
-        <button type="button" class="rail-btn ${book.isBilingual ? 'accent-on' : ''}" id="rail-sub" title="切换双语字幕模式 (Alt+T) · 按住 Alt 可偷看">
+        <button type="button" class="rail-btn ${book.isBilingual ? 'accent-on' : ''}" id="rail-sub" title="切换双语字幕模式 (Shift+Tab) · 按住 Tab 偷看">
           <span style="font-size:13px;font-weight:700;">译</span>
           <span class="rail-tag" id="rail-sub-tag">${subModeInfo().tag}</span>
         </button>
-        <button type="button" class="rail-btn ${store.settings.ttsAutoSpeakSentence ? 'active' : ''}" id="rail-tts" title="朗读当前段 (Alt+S)">
+        <button type="button" class="rail-btn ${store.settings.ttsAutoSpeakSentence ? 'active' : ''}" id="rail-tts" title="朗读当前段 (Ctrl+Enter)">
           <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="7" r="3"/><path d="M3 16c0-2.5 2.2-4 5-4s5 1.5 5 4M14 6.5c1 .9 1.5 2 1.5 3.5s-.5 2.6-1.5 3.5M16.2 4.5c1.5 1.4 2.3 3.3 2.3 5.5s-.8 4.1-2.3 5.5"/></svg>
         </button>
         <button type="button" class="rail-btn" id="rail-vocab" title="打开生词本侧栏">
@@ -469,26 +469,36 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
       return;
     }
 
-    // Alt hold = Peek current paragraph translation!
-    if (e.key === 'Alt') {
+    // Tab = Hold to peek current paragraph translation; Shift+Tab = Cycle subtitle mode
+    // Prevent default on every Tab keydown (including repeats) so browser focus never shifts!
+    if (e.key === 'Tab') {
+      const modalOpen = !document.getElementById('modal-root')?.classList.contains('hidden');
+      if (modalOpen) return;
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.shiftKey) {
+        if (!e.repeat) cycleSubtitleMode();
+        return;
+      }
       if (mode === 'typing' && book.isBilingual) {
         renderer.setPeekActive(true);
+        keyboard.setHeld('Tab', true);
       }
       return;
     }
 
-    // Alt + T = Cycle subtitle mode
-    if (e.altKey && (e.key === 't' || e.key === 'T')) {
-      e.preventDefault();
-      cycleSubtitleMode();
-      return;
-    }
-
-    // Alt + S = Speak current paragraph
-    if (e.altKey && (e.key === 's' || e.key === 'S')) {
+    // Ctrl + Enter = Speak current paragraph via TTS (zero browser conflict on Windows/macOS)
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === 'Enter') {
       e.preventDefault();
       const curP = curPage.paragraphs[engine.currentParaIndex];
       if (curP?.text) tts.speak(curP.text, book.language || 'en');
+      return;
+    }
+
+    // Ctrl + / = Open keyboard shortcuts help modal
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key === '/') {
+      e.preventDefault();
+      root.querySelector('#rail-help')?.click();
       return;
     }
 
@@ -546,8 +556,11 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
   };
 
   const onKeyUp = (e) => {
-    if (e.key === 'Alt') {
+    if (e.key === 'Tab') {
+      const modalOpen = !document.getElementById('modal-root')?.classList.contains('hidden');
+      if (!modalOpen) e.preventDefault();
       renderer.setPeekActive(false);
+      keyboard.setHeld('Tab', false);
     }
   };
 
@@ -586,7 +599,11 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
   imeSink.addEventListener('compositionend', onCompEnd);
   imeSink.addEventListener('input', onSinkInput);
 
-  const onWinBlur = () => applyFocusVisual(false);
+  const onWinBlur = () => {
+    renderer.setPeekActive(false);
+    keyboard.setHeld('Tab', false);
+    applyFocusVisual(false);
+  };
   const onWinResize = () => renderer.updateCaret({ scroll: false });
 
   window.addEventListener('keydown', onKeyDown);
@@ -692,9 +709,10 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
     engine.pause();
     const helpHtml = `
       <div style="display:flex;flex-direction:column;gap:10px;font-size:13.5px;">
-        <div style="display:flex;justify-content:space-between;"><span>临时偷看当前段双语译文</span><span>按住 <kbd>Alt</kbd></span></div>
-        <div style="display:flex;justify-content:space-between;"><span>循环切换 4 种双语字幕模式</span><span><kbd>Alt</kbd> + <kbd>T</kbd></span></div>
-        <div style="display:flex;justify-content:space-between;"><span>朗读当前正在敲的段落</span><span><kbd>Alt</kbd> + <kbd>S</kbd></span></div>
+        <div style="display:flex;justify-content:space-between;"><span>临时偷看当前段双语译文</span><span>按住 <kbd>Tab</kbd></span></div>
+        <div style="display:flex;justify-content:space-between;"><span>循环切换 4 种双语字幕模式</span><span><kbd>Shift</kbd> + <kbd>Tab</kbd></span></div>
+        <div style="display:flex;justify-content:space-between;"><span>朗读当前正在敲的段落</span><span><kbd>Ctrl</kbd> + <kbd>Enter</kbd></span></div>
+        <div style="display:flex;justify-content:space-between;"><span>打开此快捷键指南</span><span><kbd>Ctrl</kbd> + <kbd>/</kbd></span></div>
         <div style="display:flex;justify-content:space-between;"><span>点词查释义 / AI 语境精讲</span><span>单击单词或拖动划选短语</span></div>
         <div style="display:flex;justify-content:space-between;"><span>关闭查词弹窗或侧边栏</span><span><kbd>Esc</kbd></span></div>
         <div style="display:flex;justify-content:space-between;"><span>切换打字与阅读模式</span><span>点击右上角 ⌨️ / 📖 开关</span></div>

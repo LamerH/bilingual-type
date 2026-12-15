@@ -52,11 +52,11 @@ export async function renderSettingsView(root) {
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-label">默认双语字幕模式</div>
-                <div class="setting-desc">练习时随时可按 Alt+T 切换，或按住 Alt 临时偷看当前段译文。</div>
+                <div class="setting-desc">练习时随时可按 Shift+Tab 切换，或按住 Tab 临时偷看当前段译文（零焦点冲突）。</div>
               </div>
               <div class="setting-ctrl">
                 <select class="select" id="set-submode">
-                  <option value="hidden" ${s.subtitleMode === 'hidden' ? 'selected' : ''}>盲打隐藏（按 Alt 偷看）</option>
+                  <option value="hidden" ${s.subtitleMode === 'hidden' ? 'selected' : ''}>盲打隐藏（按住 Tab 偷看）</option>
                   <option value="current" ${s.subtitleMode === 'current' ? 'selected' : ''}>当前段跟随显示</option>
                   <option value="reveal" ${s.subtitleMode === 'reveal' ? 'selected' : ''}>敲完本段后揭晓译文</option>
                   <option value="always" ${s.subtitleMode === 'always' ? 'selected' : ''}>全文上下对照</option>

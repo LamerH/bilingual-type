@@ -13,7 +13,7 @@ const ROWS = [
     { k: '=', shift: '+', f: 'rp' }, { k: 'Backspace', label: 'Backspace', cls: 'w-20', f: 'rp' },
   ],
   [
-    { k: 'Tab', label: 'Tab', cls: 'w-15', f: 'lp' },
+    { k: 'Tab', label: 'Tab 译', cls: 'w-15', f: 'lp' },
     { k: 'q', f: 'lp' }, { k: 'w', f: 'lr' }, { k: 'e', f: 'lm' }, { k: 'r', f: 'li' }, { k: 't', f: 'li' },
     { k: 'y', f: 'ri' }, { k: 'u', f: 'ri' }, { k: 'i', f: 'rm' }, { k: 'o', f: 'rr' }, { k: 'p', f: 'rp' },
     { k: '[', shift: '{', f: 'rp' }, { k: ']', shift: '}', f: 'rp' }, { k: '\\', shift: '|', cls: 'w-15', f: 'rp' },
@@ -34,7 +34,7 @@ const ROWS = [
     { k: 'Control', label: 'Ctrl', cls: 'w-15' },
     { k: 'Alt', label: 'Alt', cls: 'w-15' },
     { k: ' ', label: 'Space', cls: 'w-space' },
-    { k: 'AltRight', label: 'Alt (偷看译文)', cls: 'w-20' },
+    { k: 'AltRight', label: 'Alt', cls: 'w-15' },
   ],
 ];
 
@@ -121,5 +121,11 @@ export class VirtualKeyboard {
     const cls = isError ? 'is-error' : 'is-pressed';
     el.classList.add(cls);
     setTimeout(() => el.classList.remove(cls), 120);
+  }
+
+  setHeld(keyId, held) {
+    const el = this.keyEls.get(keyId);
+    if (!el) return;
+    el.classList.toggle('is-pressed', !!held);
   }
 }
