@@ -153,6 +153,7 @@ export async function renderVocabView(root) {
         await deleteVocabItem(btn.dataset.id);
         all = await getAllVocab();
         store.setVocabCache(all);
+        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'vocab' } }));
         showToast('已删除生词', 'info');
         render();
       });

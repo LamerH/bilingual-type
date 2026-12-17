@@ -9,7 +9,8 @@
 import { readZip } from './zip.js';
 import { parseXhtml, parseXml } from './xmlfix.js';
 import { detectLanguage, extractDocumentBlocks } from './bilingual.js';
-import { countWords, paginateParagraphs, uid } from '../utils.js';
+import { computeBookFingerprint } from '../sync/fingerprint.js';
+import { countWords, paginateParagraphs } from '../utils.js';
 
 const SKIP_FILE_RE = /(^|\/)(toc|nav|copyright|colophon|cover|titlepage|newsletter|caution|bookwalker|ad|advertisement)[^/]*\.x?html?$/i;
 
@@ -252,25 +253,24 @@ export async function parseEpubFile(arrayBuffer, { fileName = 'book.epub', words
   const tocMap = readToc(opfDoc, opfDir, files);
   const useTocGrouping = tocMap.size >= 3;
 
-  const bookId = uid('book');
-  const assets = [];
-  const assetPathToId = new Map();
+  const tempAssets = [];
+  const assetPathToTempIdx = new Map();
 
   const registerImageAsset = (zipPath) => {
     if (!zipPath || !files.has(zipPath)) return null;
-    if (assetPathToId.has(zipPath)) return assetPathToId.get(zipPath);
+    if (assetPathToTempIdx.has(zipPath)) return assetPathToTempIdx.get(zipPath);
     const bytes = files.get(zipPath);
     if (!bytes || bytes.length === 0) return null;
-    const id = `${bookId}::img_${assets.length}`;
+    const idx = tempAssets.length;
     const mime = guessMime(zipPath);
-    assets.push({ id, bookId, mime, blob: new Blob([bytes], { type: mime }) });
-    assetPathToId.set(zipPath, id);
-    return id;
+    tempAssets.push({ idx, mime, blob: new Blob([bytes], { type: mime }) });
+    assetPathToTempIdx.set(zipPath, idx);
+    return idx;
   };
 
-  let coverAssetId = null;
+  let coverTempIdx = null;
   if (meta.coverPath) {
-    coverAssetId = registerImageAsset(meta.coverPath);
+    coverTempIdx = registerImageAsset(meta.coverPath);
   }
 
   onProgress(30, `正在解析 ${spinePaths.length} 个页面并识别双语结构…`);
@@ -398,6 +398,31 @@ export async function parseEpubFile(arrayBuffer, { fileName = 'book.epub', words
   const isBilingual = translatedParaCount >= Math.max(2, totalParaCount * 0.05);
   const transLanguage = isBilingual ? detectLanguage(sampleTrans, '') : '';
 
+  // Deterministic content fingerprint ID so re-importing the same EPUB on any device re-links progress!
+  const finalTitle = meta.title || fileName.replace(/\.epub$/i, '');
+  const bookId = await computeBookFingerprint({
+    title: finalTitle,
+    author: meta.author,
+    chapters: filteredGroups,
+  });
+
+  const makeAssetId = (idx) => (idx == null ? null : `${bookId}::img_${idx}`);
+  const assets = tempAssets.map((a) => ({
+    id: makeAssetId(a.idx),
+    bookId,
+    mime: a.mime,
+    blob: a.blob,
+  }));
+  const coverAssetId = makeAssetId(coverTempIdx);
+
+  // Remap temporary numeric image indices inside paragraphs to final deterministic asset IDs
+  for (const g of filteredGroups) {
+    for (const p of g.paragraphs) {
+      if (p.images?.length) p.images = p.images.map(makeAssetId).filter(Boolean);
+      if (p.trailingImages?.length) p.trailingImages = p.trailingImages.map(makeAssetId).filter(Boolean);
+    }
+  }
+
   // Build final chapters & metadata
   const chapters = [];
   const chaptersMeta = [];
@@ -439,7 +464,9 @@ export async function parseEpubFile(arrayBuffer, { fileName = 'book.epub', words
 
   const book = {
     id: bookId,
-    title: meta.title || fileName.replace(/\.epub$/i, ''),
+    fingerprint: bookId,
+    sourceFileName: fileName,
+    title: finalTitle,
     author: meta.author,
     description: meta.description,
     year: meta.year,
@@ -455,6 +482,7 @@ export async function parseEpubFile(arrayBuffer, { fileName = 'book.epub', words
     chaptersMeta,
     coverAssetId,
     isDemo: false,
+    isInlineSyncable: false,
     createdAt: Date.now(),
     lastOpenedAt: Date.now(),
   };
@@ -491,7 +519,7 @@ export async function parseEpubFile(arrayBuffer, { fileName = 'book.epub', words
 /**
  * Create a book from plain text or pasted bilingual text (optional alternating lines).
  */
-export function parsePlainTextBook({
+export async function parsePlainTextBook({
   title = 'Quick Practice',
   author = 'Custom Text',
   rawText = '',
@@ -531,7 +559,13 @@ export function parsePlainTextBook({
     }
   }
 
-  const bookId = uid('txt');
+  const finalTitle = title.trim() || '自定义文本练习';
+  const finalAuthor = author.trim() || '自定义导入';
+  const bookId = await computeBookFingerprint({
+    title: finalTitle,
+    author: finalAuthor,
+    chapters: [{ paragraphs }],
+  });
   const language = detectLanguage(paragraphs.map((p) => p.text), 'en');
   const isBilingual = paragraphs.some((p) => !!p.translation);
   const transLanguage = isBilingual ? detectLanguage(paragraphs.map((p) => p.translation).filter(Boolean), 'zh') : '';
@@ -551,8 +585,10 @@ export function parsePlainTextBook({
 
   const book = {
     id: bookId,
-    title: title.trim() || '自定义文本练习',
-    author: author.trim() || '自定义导入',
+    fingerprint: bookId,
+    sourceFileName: `${finalTitle}.txt`,
+    title: finalTitle,
+    author: finalAuthor,
     description: '由文本文件或剪贴板直接创建的练习本。',
     year: String(new Date().getFullYear()),
     language,
@@ -567,6 +603,7 @@ export function parsePlainTextBook({
     chaptersMeta: [{ index: 0, title: chapter.title, wordCount, charCount, paraCount: paragraphs.length, pageCount }],
     coverAssetId: null,
     isDemo: false,
+    isInlineSyncable: charCount <= 60000,
     createdAt: Date.now(),
     lastOpenedAt: Date.now(),
   };

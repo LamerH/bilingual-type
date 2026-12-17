@@ -10,9 +10,21 @@ import {
   getAllVocab,
   getStorageStats,
   importLearningBackup,
+  requestPersistentStorage,
 } from '../db.js';
 import { testAiConnection } from '../learning/ai.js';
 import { tts } from '../learning/tts.js';
+import { exportFullLibraryZip, importFullLibraryZip } from '../sync/backup-zip.js';
+import {
+  isFolderMirrorSupported,
+  mirrorAllToFolder,
+  pickMirrorFolder,
+  reauthorizeMirrorFolder,
+  restoreFromMirrorFolder,
+  unlinkMirrorFolder,
+} from '../sync/folder-mirror.js';
+import { isGistConfigured, syncWithGist, testGistToken } from '../sync/gist-sync.js';
+import { refreshBackupReminder } from '../sync/sync-manager.js';
 import { AI_PRESETS, APP_VERSION, store, THEMES } from '../store.js';
 import { downloadFile, escapeHtml, showToast } from '../utils.js';
 import { ensureDemoBooksSeeded } from './books-view.js';
@@ -383,31 +395,159 @@ export async function renderSettingsView(root) {
           </div>
         </details>
 
-        <!-- 7. MANAGE DATA -->
-        <details class="acc-item">
+        <!-- 7. CLOUD SYNC & BACKUP (v1.1 4-Layer Anti-Loss) -->
+        <details class="acc-item" open>
           <summary class="acc-summary">
-            <span class="acc-summary-left"><span class="acc-arrow">›</span> MANAGE DATA · 数据备份与本地存储</span>
+            <span class="acc-summary-left"><span class="acc-arrow">›</span> CLOUD SYNC &amp; BACKUP · 云同步、本地镜像与离线备份</span>
           </summary>
           <div class="acc-body">
+            <!-- Layer 1: Browser Persistent Storage -->
             <div class="setting-row">
               <div class="setting-info">
-                <div class="setting-label">本地 IndexedDB 占用概况</div>
+                <div class="setting-label">
+                  本地存储概况
+                  ${
+                    stats.persisted === true
+                      ? '<span class="badge badge-success" style="margin-left:6px;">持久化保护已开启</span>'
+                      : '<span class="badge badge-warn" style="margin-left:6px;">浏览器默认策略</span>'
+                  }
+                </div>
                 <div class="setting-desc">
-                  书架 ${stats.booksCount} 本书 · 生词本 ${stats.vocabCount} 条 · 练习记录 ${stats.sessionsCount} 条 · 词典缓存 ${stats.dictCacheCount} 条
+                  书架 ${stats.booksCount} 本书（云端目录 ${stats.catalogCount} 本）· 生词本 ${stats.vocabCount} 条 · 练习记录 ${stats.sessionsCount} 条
                   ${stats.usageMB ? `（已用约 ${stats.usageMB} MB / 配额 ${stats.quotaMB} MB）` : ''}
                 </div>
               </div>
+              <div class="setting-ctrl">
+                ${
+                  stats.persisted !== true
+                    ? `<button type="button" class="btn btn-sm" id="btn-req-persist">申请持久化锁</button>`
+                    : ''
+                }
+              </div>
             </div>
 
-            <div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:8px;">
-              <button type="button" class="btn btn-primary" id="btn-export-backup">导出学习存档 JSON</button>
-              <label class="btn" style="position:relative;overflow:hidden;">
-                导入学习存档 JSON
-                <input type="file" id="inp-import-backup" accept=".json,application/json" style="position:absolute;inset:0;opacity:0;cursor:pointer;" />
-              </label>
-              <button type="button" class="btn" id="btn-restore-demos">恢复内置双语示例书</button>
-              <button type="button" class="btn" id="btn-clear-dictcache">清理在线词典缓存</button>
-              <button type="button" class="btn btn-danger" id="btn-reset-settings">恢复默认设置</button>
+            <!-- Layer 2: GitHub Secret Gist Smart Cloud Sync -->
+            <div style="border-top:1px solid var(--border);padding-top:16px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:10px;">
+                <div>
+                  <div class="setting-label">☁️ GitHub Secret Gist 跨设备无感云同步（推荐）</div>
+                  <div class="setting-desc">
+                    自动双向智能合并进度、生词本、统计记录、自定义短文与书架目录（换电脑后拖入原 EPUB 即可指纹认主续读）。
+                    ${
+                      s.lastGistSyncAt
+                        ? `<br/><span style="color:var(--accent);">上次同步：${new Date(s.lastGistSyncAt).toLocaleString()} · Gist ID: ${escapeHtml(s.gistId || '自动分配')}</span>`
+                        : ''
+                    }
+                  </div>
+                </div>
+                <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;">
+                  <span>自动静默同步</span>
+                  <span class="switch"><input type="checkbox" id="set-gist-auto" ${s.gistAutoSync ? 'checked' : ''} /><span class="switch-track"></span></span>
+                </label>
+              </div>
+
+              <div class="sync-guide-box" style="margin-bottom:12px;">
+                <strong>🔑 3 步获取最小权限 Token（仅需 10 秒，一次配置永久生效）：</strong>
+                <ol>
+                  <li>点击直达链接：<a href="https://github.com/settings/tokens/new?scopes=gist&description=BilingualType%20Sync" target="_blank" rel="noopener noreferrer"><strong>一键打开 GitHub Token 创建页 →</strong></a>（已自动填好备注并<strong>只勾选 <code>gist</code> 单一权限</strong>，其他所有勾选框请保持不选）。</li>
+                  <li>Expiration（有效期）建议选 <code>No expiration</code> 或 <code>90 days</code>，拉到页面最底点击绿色 <strong>Generate token</strong>。</li>
+                  <li>复制生成的 <code>ghp_...</code> 粘贴到下方（仅存在本机浏览器 <code>localStorage</code>，绝不上传），点「验证并立即同步」即自动创建<strong>私密 Secret Gist</strong>；换新设备时只需粘贴同一个 Token，会自动找回云端记录并智能合并！</li>
+                </ol>
+                <div style="margin-top:4px;opacity:0.85;">（若使用 Fine-grained Token：只需在 <code>Account permissions → Gists</code> 选择 <code>Read and write</code> 即可。）</div>
+              </div>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                <input type="password" class="input" id="set-gist-token" value="${escapeHtml(s.gistToken)}" placeholder="粘贴 GitHub Token (ghp_... / github_pat_...)" autocomplete="off" style="flex:1;min-width:240px;" />
+                <button type="button" class="btn btn-primary btn-sm" id="btn-gist-sync">验证并立即同步</button>
+                ${
+                  isGistConfigured()
+                    ? `<button type="button" class="btn btn-sm btn-danger" id="btn-gist-disconnect">断开同步</button>`
+                    : ''
+                }
+              </div>
+            </div>
+
+            <!-- Layer 3: Local / Cloud-Drive Folder Auto-Mirror -->
+            <div style="border-top:1px solid var(--border);padding-top:16px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+                <div class="setting-info">
+                  <div class="setting-label">
+                    📂 本地 / 网盘文件夹自动镜像（连轻小说与插图一起防丢）
+                    ${
+                      store.runtime.folderStatus === 'granted'
+                        ? `<span class="badge badge-success" style="margin-left:6px;">已连接：${escapeHtml(store.runtime.folderName)}</span>`
+                        : store.runtime.folderStatus === 'needs-auth'
+                          ? `<span class="badge badge-warn" style="margin-left:6px;">重启后待重新授权：${escapeHtml(store.runtime.folderName)}</span>`
+                          : ''
+                    }
+                  </div>
+                  <div class="setting-desc">
+                    选择电脑上的任意目录（<strong>强烈建议选 OneDrive / 坚果云 / 百度网盘同步目录</strong>），进度、生词与已导入的所有 EPUB 正文和高清插图会自动静默备份到硬盘，清缓存或重装系统后一键全量原地复活。
+                  </div>
+                </div>
+                ${
+                  isFolderMirrorSupported()
+                    ? `<label style="display:flex;align-items:center;gap:8px;font-size:12.5px;">
+                        <span>自动镜像</span>
+                        <span class="switch"><input type="checkbox" id="set-folder-auto" ${s.folderAutoMirror ? 'checked' : ''} /><span class="switch-track"></span></span>
+                      </label>`
+                    : ''
+                }
+              </div>
+
+              ${
+                !isFolderMirrorSupported()
+                  ? `<div style="font-size:12.5px;color:var(--text-muted);">当前浏览器不支持本地目录 API（请使用桌面版 Chrome 或 Edge，或直接使用下方 .btbackup.zip 全量便携包）。</div>`
+                  : `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;">
+                      ${
+                        store.runtime.folderStatus === 'needs-auth'
+                          ? `<button type="button" class="btn btn-primary btn-sm" id="btn-folder-reauth">🔑 一键重新授权并同步</button>`
+                          : ''
+                      }
+                      ${
+                        store.runtime.folderStatus === 'granted'
+                          ? `<button type="button" class="btn btn-primary btn-sm" id="btn-folder-mirror-now">立即全量镜像到目录</button>`
+                          : ''
+                      }
+                      <button type="button" class="btn btn-sm" id="btn-folder-pick">${store.runtime.folderStatus === 'unlinked' ? '选择本地镜像目录' : '更换镜像目录'}</button>
+                      <button type="button" class="btn btn-sm" id="btn-folder-restore">从目录一键恢复全部书库</button>
+                      ${
+                        store.runtime.folderStatus !== 'unlinked'
+                          ? `<button type="button" class="btn btn-sm btn-danger" id="btn-folder-unlink">解除绑定</button>`
+                          : ''
+                      }
+                    </div>
+                    <div id="folder-progress-msg" style="font-size:12px;color:var(--accent);margin-top:6px;"></div>`
+              }
+            </div>
+
+            <!-- Layer 4: Offline Portable Backups (.btbackup.zip + Light JSON) -->
+            <div style="border-top:1px solid var(--border);padding-top:16px;">
+              <div class="setting-label" style="margin-bottom:4px;">📦 离线便携包备份与恢复（通用兜底 · 全浏览器可用）</div>
+              <div class="setting-desc" style="margin-bottom:10px;">
+                <strong>完整书库包（.btbackup.zip）</strong>包含你导入的所有小说、封面插图及学习记录；<strong>轻量存档（.json）</strong>仅几十 KB，适合快速跨设备智能合并。
+              </div>
+
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary btn-sm" id="btn-export-zip">导出完整书库包 (.btbackup.zip)</button>
+                <label class="btn btn-sm" style="position:relative;overflow:hidden;">
+                  导入完整书库包 (.btbackup.zip)
+                  <input type="file" id="inp-import-zip" accept=".zip,.btbackup.zip,application/zip" style="position:absolute;inset:0;opacity:0;cursor:pointer;" />
+                </label>
+                <button type="button" class="btn btn-sm" id="btn-export-backup">导出轻量存档 (.json)</button>
+                <label class="btn btn-sm" style="position:relative;overflow:hidden;">
+                  智能合并导入 (.json)
+                  <input type="file" id="inp-import-backup" accept=".json,application/json" style="position:absolute;inset:0;opacity:0;cursor:pointer;" />
+                </label>
+              </div>
+              <div id="zip-progress-msg" style="font-size:12px;color:var(--accent);margin-top:6px;"></div>
+            </div>
+
+            <!-- Maintenance -->
+            <div style="border-top:1px solid var(--border);padding-top:14px;display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="btn-restore-demos">恢复内置双语示例书</button>
+              <button type="button" class="btn btn-sm" id="btn-clear-dictcache">清理在线词典缓存</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btn-reset-settings">恢复默认设置</button>
             </div>
           </div>
         </details>
@@ -531,7 +671,161 @@ export async function renderSettingsView(root) {
     }
   });
 
-  // Data Management
+  // Layer 1: Persistent storage lock
+  root.querySelector('#btn-req-persist')?.addEventListener('click', async () => {
+    const ok = await requestPersistentStorage();
+    store.setRuntime({ persisted: ok });
+    showToast(ok ? '浏览器已授予持久化存储保护！' : '浏览器暂未授予（将本站加入书签或频繁访问后会自动授信）', ok ? 'success' : 'info', 3400);
+    renderSettingsView(root);
+  });
+
+  // Layer 2: GitHub Secret Gist Cloud Sync
+  const gistTokenInp = root.querySelector('#set-gist-token');
+  root.querySelector('#set-gist-auto')?.addEventListener('change', (e) => {
+    store.saveSettings({ gistAutoSync: e.target.checked }, { silentSync: true });
+  });
+  gistTokenInp?.addEventListener('change', () => {
+    store.saveSettings({ gistToken: gistTokenInp.value.trim() }, { silentSync: true });
+  });
+  root.querySelector('#btn-gist-sync')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    const tok = (gistTokenInp?.value || '').trim();
+    if (!tok) {
+      showToast('请先粘贴 GitHub Token（仅需勾选 gist 权限）', 'error');
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = '验证同步中…';
+    try {
+      const info = await testGistToken(tok);
+      store.saveSettings(
+        { gistToken: tok, gistId: info.existingGistId || store.settings.gistId },
+        { silentSync: true },
+      );
+      const res = await syncWithGist();
+      await refreshBackupReminder();
+      showToast(
+        `GitHub (${info.login}) 同步成功！已合并 ${res.pushedVocab} 条生词与 ${res.pushedCatalog} 条书架记录`,
+        'success',
+        3600,
+      );
+      renderSettingsView(root);
+    } catch (err) {
+      showToast(`云同步失败：${err.message}`, 'error', 4500);
+      btn.disabled = false;
+      btn.textContent = '验证并立即同步';
+    }
+  });
+  root.querySelector('#btn-gist-disconnect')?.addEventListener('click', async () => {
+    if (!confirm('确定断开 GitHub Gist 云同步吗？（不会删除你的本地数据与云端 Gist 备份）')) return;
+    store.saveSettings({ gistToken: '', gistId: '', lastGistSyncAt: 0 }, { silentSync: true });
+    store.setRuntime({ syncStatus: 'idle', syncMessage: '' });
+    await refreshBackupReminder();
+    showToast('已断开 GitHub Gist 云同步', 'info');
+    renderSettingsView(root);
+  });
+
+  // Layer 3: Local Folder Auto-Mirror (File System Access API)
+  const folderMsg = root.querySelector('#folder-progress-msg');
+  root.querySelector('#set-folder-auto')?.addEventListener('change', (e) => {
+    store.saveSettings({ folderAutoMirror: e.target.checked }, { silentSync: true });
+  });
+  root.querySelector('#btn-folder-pick')?.addEventListener('click', async () => {
+    try {
+      await pickMirrorFolder();
+      const res = await mirrorAllToFolder(store.settings, (_p, m) => { if (folderMsg) folderMsg.textContent = m; });
+      await refreshBackupReminder();
+      showToast(`目录绑定成功，已镜像全部进度与 ${res.booksMirrored} 本书！`, 'success', 3400);
+      renderSettingsView(root);
+    } catch (err) {
+      if (err.name !== 'AbortError') showToast(`目录绑定失败：${err.message}`, 'error', 4000);
+    }
+  });
+  root.querySelector('#btn-folder-reauth')?.addEventListener('click', async () => {
+    try {
+      await reauthorizeMirrorFolder();
+      await mirrorAllToFolder(store.settings, (_p, m) => { if (folderMsg) folderMsg.textContent = m; });
+      showToast('重新授权成功，自动镜像已恢复！', 'success');
+      renderSettingsView(root);
+    } catch (err) {
+      if (err.name !== 'AbortError') showToast(err.message, 'error', 3600);
+    }
+  });
+  root.querySelector('#btn-folder-mirror-now')?.addEventListener('click', async () => {
+    try {
+      const res = await mirrorAllToFolder(store.settings, (_p, m) => { if (folderMsg) folderMsg.textContent = m; });
+      showToast(`全量镜像完成（含 ${res.booksMirrored} 本书与插图）`, 'success');
+    } catch (err) {
+      showToast(err.message, 'error', 3600);
+      renderSettingsView(root);
+    }
+  });
+  root.querySelector('#btn-folder-restore')?.addEventListener('click', async () => {
+    try {
+      const res = await restoreFromMirrorFolder((_p, m) => { if (folderMsg) folderMsg.textContent = m; });
+      if (res.settings) {
+        store.saveSettings(
+          { ...res.settings, aiApiKey: store.settings.aiApiKey, gistToken: store.settings.gistToken, gistId: store.settings.gistId },
+          { silentSync: true },
+        );
+      }
+      store.setVocabCache(await getAllVocab());
+      showToast(`目录恢复成功：${res.booksRestored} 本书、${res.progressCount} 条进度、${res.vocabCount} 条生词！`, 'success', 4000);
+      renderSettingsView(root);
+    } catch (err) {
+      if (err.name !== 'AbortError') showToast(`恢复失败：${err.message}`, 'error', 4000);
+    }
+  });
+  root.querySelector('#btn-folder-unlink')?.addEventListener('click', async () => {
+    await unlinkMirrorFolder();
+    await refreshBackupReminder();
+    showToast('已解除本地目录绑定（原硬盘备份文件保持不动）', 'info');
+    renderSettingsView(root);
+  });
+
+  // Layer 4: Full .btbackup.zip & Light JSON Backup
+  const zipMsg = root.querySelector('#zip-progress-msg');
+  root.querySelector('#btn-export-zip')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const { blob, booksCount, sizeMB } = await exportFullLibraryZip(store.settings, (_p, m) => {
+        if (zipMsg) zipMsg.textContent = m;
+      });
+      downloadFile(`bilingualtype-full-${new Date().toISOString().slice(0, 10)}.btbackup.zip`, blob, 'application/zip');
+      store.saveSettings({ lastBackupAt: Date.now() }, { silentSync: true });
+      await refreshBackupReminder();
+      showToast(`完整书库包已导出（含 ${booksCount} 本书，${sizeMB} MB）`, 'success', 3500);
+    } catch (err) {
+      showToast(`打包失败：${err.message}`, 'error', 4000);
+    } finally {
+      btn.disabled = false;
+      if (zipMsg) zipMsg.textContent = '';
+    }
+  });
+
+  root.querySelector('#inp-import-zip')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const res = await importFullLibraryZip(buf, (_p, m) => { if (zipMsg) zipMsg.textContent = m; });
+      if (res.settings) {
+        store.saveSettings(
+          { ...res.settings, aiApiKey: store.settings.aiApiKey, gistToken: store.settings.gistToken, gistId: store.settings.gistId },
+          { silentSync: true },
+        );
+      }
+      store.setVocabCache(await getAllVocab());
+      showToast(`全量包恢复成功：${res.booksRestored} 本书、${res.progressCount} 条进度、${res.vocabCount} 条生词！`, 'success', 4200);
+      renderSettingsView(root);
+    } catch (err) {
+      showToast(`恢复失败：${err.message}`, 'error', 4200);
+    } finally {
+      if (zipMsg) zipMsg.textContent = '';
+    }
+  });
+
   root.querySelector('#btn-export-backup')?.addEventListener('click', async () => {
     const data = await exportLearningBackup(store.settings);
     downloadFile(
@@ -539,7 +833,9 @@ export async function renderSettingsView(root) {
       JSON.stringify(data, null, 2),
       'application/json;charset=utf-8',
     );
-    showToast('学习存档已导出（已自动剥离 API Key）', 'success');
+    store.saveSettings({ lastBackupAt: Date.now() }, { silentSync: true });
+    await refreshBackupReminder();
+    showToast('轻量学习存档已导出（已自动剥离 API Key 与 Token）', 'success');
   });
 
   root.querySelector('#inp-import-backup')?.addEventListener('change', async (e) => {
@@ -549,12 +845,13 @@ export async function renderSettingsView(root) {
       const payload = JSON.parse(await file.text());
       const res = await importLearningBackup(payload);
       if (payload.settings) {
-        // Keep current local API Key intact when importing
-        const curKey = store.settings.aiApiKey;
-        store.saveSettings({ ...payload.settings, aiApiKey: curKey });
+        store.saveSettings(
+          { ...payload.settings, aiApiKey: store.settings.aiApiKey, gistToken: store.settings.gistToken, gistId: store.settings.gistId },
+          { silentSync: true },
+        );
       }
       store.setVocabCache(await getAllVocab());
-      showToast(`导入成功：${res.progressCount} 条进度、${res.vocabCount} 条生词、${res.sessionsCount} 条统计`, 'success', 3500);
+      showToast(`智能合并导入成功：${res.progressCount} 条进度、${res.vocabCount} 条生词、${res.sessionsCount} 条统计`, 'success', 3600);
       renderSettingsView(root);
     } catch (err) {
       showToast(`导入失败：${err.message}`, 'error');

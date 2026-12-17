@@ -1,11 +1,11 @@
 /**
  * Reactive Settings & App State Store (persisted to localStorage).
- * API keys are kept strictly in local browser storage and NEVER bundled in source code.
+ * API keys & GitHub Gist tokens are kept strictly in local browser storage and NEVER bundled in source code.
  */
 
 const SETTINGS_KEY = 'bilingualtype_settings_v1';
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 export const THEMES = [
   { id: 'midnight', name: 'Midnight Slate', desc: '深邃夜读 · 默认', bg: '#12151e', surface: '#202536', accent: '#2dd4bf', text: '#c8d3ea' },
@@ -57,23 +57,23 @@ export const DEFAULT_SETTINGS = {
   theme: 'midnight',
 
   // Typing Mode
-  typingFont: 'mono',           // 'mono' | 'serif' | 'sans'
-  typingSize: 24,               // px
+  typingFont: 'mono',
+  typingSize: 24,
   typingLine: 1.78,
-  typingWidth: 760,             // px
-  caretStyle: 'bar',            // 'bar' | 'underline' | 'block'
-  typedStyle: 'dim',            // 'dim' | 'green'
-  stopOnError: false,           // true = must backspace to fix; false = highlight red & allow continue
-  smartPunctuation: true,       // map “”->"", ‘’->'', …->..., —->-, forgiving accents
-  forgiveAccents: true,         // é accepts e
-  requireEnterForNewline: true, // press Enter at paragraph end (false allows Space too)
-  subtitleMode: 'current',      // 'hidden' | 'current' | 'reveal' | 'always'
-  wordsPerPage: 280,            // auto-pagination target words per page (200~400)
+  typingWidth: 760,
+  caretStyle: 'bar',
+  typedStyle: 'dim',
+  stopOnError: false,
+  smartPunctuation: true,
+  forgiveAccents: true,
+  requireEnterForNewline: true,
+  subtitleMode: 'current',
+  wordsPerPage: 280,
   blurOnUnfocus: true,
   highlightVocabInText: true,
 
   // Reading Mode
-  readingFont: 'serif',         // 'serif' | 'sans' | 'mono'
+  readingFont: 'serif',
   readingSize: 19,
   readingLine: 1.88,
   readingWidth: 720,
@@ -86,12 +86,12 @@ export const DEFAULT_SETTINGS = {
 
   // Sounds & TTS
   soundEnabled: true,
-  soundProfile: 'mechanical',   // 'mechanical' | 'typewriter' | 'soft'
+  soundProfile: 'mechanical',
   soundVolume: 0.5,
   ttsRate: 1.0,
   ttsVoiceEn: '',
   ttsVoiceJa: '',
-  ttsAutoSpeakSentence: false,  // speak completed paragraph/sentence automatically
+  ttsAutoSpeakSentence: false,
 
   // Dictionary & AI (BYOK - strictly local)
   enableOnlineDict: true,
@@ -101,7 +101,24 @@ export const DEFAULT_SETTINGS = {
   aiApiKey: '',
   aiPrompt:
     '你是专业的外语与轻小说阅读导师。请结合所给原文句子（及参考译文，如有），简洁精准地解析选中的词或短语：\n1. 当前语境下的最贴切中文释义与词性\n2. 常见搭配或细微语气/轻小说表达 nuances\n3. 若选中为短语或整句，简析核心语法结构\n请控制在 180 字以内，排版清晰。',
+
+  // v1.1 Cloud Sync & Backup (secrets stay strictly in localStorage)
+  gistToken: '',
+  gistId: '',
+  gistAutoSync: true,
+  lastGistSyncAt: 0,
+  lastBackupAt: 0,
+  folderAutoMirror: true,
 };
+
+// Keys stripped from cloud sync & exported settings so secrets never leave the browser
+export const SECRET_SETTING_KEYS = ['aiApiKey', 'gistToken', 'gistId', 'lastGistSyncAt', 'lastBackupAt'];
+
+export function stripSecretSettings(settings) {
+  const clean = { ...settings };
+  for (const k of SECRET_SETTING_KEYS) delete clean[k];
+  return clean;
+}
 
 class Store extends EventTarget {
   constructor() {
@@ -109,7 +126,13 @@ class Store extends EventTarget {
     this.settings = this._loadSettings();
     this.runtime = {
       vocabCount: 0,
-      vocabSet: new Set(), // normalized lowercase terms for O(1) in-text highlighting
+      vocabSet: new Set(),
+      persisted: null,            // true | false | null
+      syncStatus: 'idle',         // 'idle' | 'syncing' | 'synced' | 'error'
+      syncMessage: '',
+      folderStatus: 'unlinked',   // 'unsupported' | 'unlinked' | 'needs-auth' | 'granted'
+      folderName: '',
+      needsBackupReminder: false,
     };
   }
 
@@ -124,7 +147,7 @@ class Store extends EventTarget {
     }
   }
 
-  saveSettings(patch) {
+  saveSettings(patch, { silentSync = false } = {}) {
     this.settings = { ...this.settings, ...patch };
     try {
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings));
@@ -132,14 +155,24 @@ class Store extends EventTarget {
       console.warn('Failed to persist settings:', e);
     }
     this.applyAppearance();
-    this.dispatchEvent(new CustomEvent('settings', { detail: this.settings }));
+    this.dispatchEvent(new CustomEvent('settings', { detail: { settings: this.settings, silentSync } }));
   }
 
   resetSettings() {
-    this.settings = { ...DEFAULT_SETTINGS };
-    localStorage.removeItem(SETTINGS_KEY);
+    const keepSecrets = {
+      aiApiKey: this.settings.aiApiKey,
+      gistToken: this.settings.gistToken,
+      gistId: this.settings.gistId,
+    };
+    this.settings = { ...DEFAULT_SETTINGS, ...keepSecrets };
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings));
     this.applyAppearance();
-    this.dispatchEvent(new CustomEvent('settings', { detail: this.settings }));
+    this.dispatchEvent(new CustomEvent('settings', { detail: { settings: this.settings, silentSync: true } }));
+  }
+
+  setRuntime(patch) {
+    this.runtime = { ...this.runtime, ...patch };
+    this.dispatchEvent(new CustomEvent('runtime', { detail: this.runtime }));
   }
 
   cycleTheme() {

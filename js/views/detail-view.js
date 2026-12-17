@@ -43,18 +43,23 @@ export async function renderDetailView(root, bookId) {
     const isCompleted = !!prog?.completedChapters?.[ch.index];
     const doneChars = isCompleted ? ch.charCount : Math.min(ch.charCount, cp?.doneChars || 0);
     const pct = ch.charCount ? Math.round((doneChars / ch.charCount) * 100) : 0;
+    let lastPageIndex = cp?.pageIndex || 0;
+    if (cp && cp.chapterParaIndex != null && !cp.pageCompleted) {
+      const found = pages.findIndex((pg) => cp.chapterParaIndex >= pg.startPara && cp.chapterParaIndex <= pg.endPara);
+      if (found >= 0) lastPageIndex = found;
+    }
     return {
       ch,
       pageCount,
       pct,
       isCompleted,
-      lastPageIndex: cp?.pageIndex || 0,
+      lastPageIndex,
     };
   });
 
   const totalPages = chapterRowsData.reduce((s, r) => s + r.pageCount, 0);
   const startChIdx = prog ? (prog.chapterIndex || 0) : 0;
-  const startPageIdx = prog ? (prog.pageIndex || 0) : 0;
+  const startPageIdx = chapterRowsData[startChIdx]?.lastPageIndex ?? (prog ? (prog.pageIndex || 0) : 0);
   const hasStarted = !!prog;
 
   const coverHtml = coverUrl
@@ -156,11 +161,13 @@ export async function renderDetailView(root, bookId) {
       bookId: book.id,
       chapterIndex: 0,
       pageIndex: 0,
+      chapterParaIndex: 0,
       paraIndex: 0,
       charIndex: 0,
       completedChapters: {},
       chapterProgress: {},
     });
+    window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'progress', bookId: book.id } }));
     showToast('已重置本书进度', 'info');
     renderDetailView(root, bookId);
   });
@@ -168,6 +175,7 @@ export async function renderDetailView(root, bookId) {
   root.querySelector('#btn-delete-book')?.addEventListener('click', async () => {
     if (!confirm(`确定要从本地书架删除《${book.title}》吗？`)) return;
     await deleteBook(book.id);
+    window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-deleted', bookId: book.id } }));
     showToast('已删除书籍', 'info');
     location.hash = '#/books';
   });

@@ -70,6 +70,7 @@ export async function openVocabDrawer({ bookId = '', onClose = () => {} } = {}) 
     drawer.querySelectorAll('.dr-del').forEach((btn) => {
       btn.addEventListener('click', async () => {
         await deleteVocabItem(btn.dataset.id);
+        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'vocab' } }));
         render();
       });
     });
@@ -120,6 +121,7 @@ export async function toggleVocabMastery(item) {
   await saveVocabItem(updated);
   const all = await getAllVocab();
   store.setVocabCache(all);
+  window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'vocab' } }));
   return updated;
 }
 

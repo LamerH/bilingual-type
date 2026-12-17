@@ -534,6 +534,79 @@
   border-left: 2px solid var(--accent);
 }
 
+/* v1.1 Re-auth Banner & Ghost Book Cards */
+.auth-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 18px;
+  margin-bottom: 20px;
+  border-radius: var(--radius-lg);
+  background: var(--warn-bg);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  color: var(--text-strong);
+  flex-wrap: wrap;
+}
+
+.auth-banner.subtle {
+  background: var(--bg-elevated);
+  border-color: var(--border-strong);
+}
+
+.ghost-card {
+  position: relative;
+  border-style: dashed;
+  border-color: var(--border-strong);
+  background: var(--bg-deep);
+}
+
+.ghost-card:hover {
+  border-color: var(--accent);
+  background: var(--bg-elevated);
+}
+
+.ghost-dismiss {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 4;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ghost-dismiss:hover {
+  color: var(--error);
+  border-color: var(--error);
+}
+
+.sync-guide-box {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: var(--bg-deep);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--text-muted);
+}
+
+.sync-guide-box ol {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.sync-guide-box strong {
+  color: var(--text-strong);
+}
+
 @media (max-width: 820px) {
   .detail-hero { grid-template-columns: 1fr; gap: 22px; }
   .upload-grid { grid-template-columns: 1fr; }

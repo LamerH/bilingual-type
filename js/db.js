@@ -1,11 +1,25 @@
 /**
- * IndexedDB Storage Layer for BilingualType.
- * Stores books, chapters, binary cover/illustration assets, reading/typing progress,
- * vocabulary notebook entries, typing sessions, and dictionary cache.
+ * IndexedDB Storage Layer for BilingualType (v1.1 — DB Version 2).
+ *
+ * Stores:
+ *  - books, chapters, assets (covers/illustrations)
+ *  - progress (indexed by deterministic fingerprint bookId + absolute chapterParaIndex)
+ *  - vocab (with soft-delete tombstones in `meta` so multi-device sync never resurrects deleted terms)
+ *  - sessions (WPM/acc/errorKeys)
+ *  - dictCache
+ *  - catalog (lightweight ghost-book entries synced across devices so remote books show up for 1-click re-link)
+ *  - meta (persistent DirectoryHandle for File System Access API, tombstones, sync timestamps)
+ *
+ * Also implements synchronous localStorage hot-backup recovery for zero-loss pagehide/F5 durability
+ * and deterministic multi-device smart merge!
  */
 
+import { computeBookFingerprint } from './sync/fingerprint.js';
+import { stripSecretSettings } from './store.js';
+
 const DB_NAME = 'BilingualTypeDB';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
+const HOT_BACKUP_KEY = 'bilingualtype_hotbackup_v1';
 
 let dbPromise = null;
 
@@ -43,6 +57,13 @@ function openDB() {
       }
       if (!db.objectStoreNames.contains('dictCache')) {
         db.createObjectStore('dictCache', { keyPath: 'key' });
+      }
+      // v1.1 stores
+      if (!db.objectStoreNames.contains('catalog')) {
+        db.createObjectStore('catalog', { keyPath: 'bookId' });
+      }
+      if (!db.objectStoreNames.contains('meta')) {
+        db.createObjectStore('meta', { keyPath: 'key' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -93,18 +114,87 @@ async function deleteByKey(storeName, key) {
   await txDone(tx);
 }
 
+// ---------- Persistent Storage Protection ----------
+
+export async function requestPersistentStorage() {
+  if (!navigator.storage || !navigator.storage.persisted) return null;
+  try {
+    const already = await navigator.storage.persisted();
+    if (already) return true;
+    if (navigator.storage.persist) {
+      return await navigator.storage.persist();
+    }
+    return false;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- Meta & Tombstones ----------
+
+export async function getMeta(key) {
+  const rec = await getByKey('meta', key);
+  return rec ? rec.value : null;
+}
+
+export async function setMeta(key, value) {
+  return putOne('meta', { key, value, updatedAt: Date.now() });
+}
+
+export async function deleteMeta(key) {
+  return deleteByKey('meta', key);
+}
+
+export async function getDeletedVocabMap() {
+  return (await getMeta('deletedVocab')) || {};
+}
+
+// ---------- Catalog (for Ghost Book Re-link across devices) ----------
+
+export function buildCatalogEntry(book) {
+  return {
+    bookId: book.id,
+    fingerprint: book.fingerprint || book.id,
+    title: book.title,
+    author: book.author || '',
+    language: book.language || 'en',
+    transLanguage: book.transLanguage || '',
+    isBilingual: !!book.isBilingual,
+    bilingualFormat: book.bilingualFormat || 'monolingual',
+    totalWords: book.totalWords || 0,
+    totalChars: book.totalChars || 0,
+    chapterCount: book.chapterCount || 0,
+    sourceFileName: book.sourceFileName || '',
+    isDemo: !!book.isDemo,
+    isInlineSyncable: !!book.isInlineSyncable,
+    updatedAt: book.lastOpenedAt || book.createdAt || Date.now(),
+  };
+}
+
+export async function getAllCatalog() {
+  return getAll('catalog');
+}
+
+export async function deleteCatalogEntry(bookId) {
+  return deleteByKey('catalog', bookId);
+}
+
 // ---------- Books & Chapters & Assets ----------
 
 export async function saveFullBook({ book, chapters, assets = [] }) {
   const db = await openDB();
-  const tx = db.transaction(['books', 'chapters', 'assets'], 'readwrite');
-  tx.objectStore('books').put(book);
+  const tx = db.transaction(['books', 'chapters', 'assets', 'catalog'], 'readwrite');
+  const normBook = { ...book, fingerprint: book.fingerprint || book.id };
+  tx.objectStore('books').put(normBook);
   const chStore = tx.objectStore('chapters');
   for (const ch of chapters) chStore.put(ch);
   const asStore = tx.objectStore('assets');
   for (const as of assets) asStore.put(as);
+  if (!normBook.isDemo) {
+    tx.objectStore('catalog').put(buildCatalogEntry(normBook));
+  }
   await txDone(tx);
-  return book;
+  return normBook;
 }
 
 export async function getAllBooks() {
@@ -132,6 +222,12 @@ export async function getChapter(bookId, chapterIndex) {
   return getByKey('chapters', `${bookId}::${chapterIndex}`);
 }
 
+export async function getBookAssets(bookId) {
+  const db = await openDB();
+  const tx = db.transaction('assets', 'readonly');
+  return reqToPromise(tx.objectStore('assets').index('bookId').getAll(bookId));
+}
+
 export async function getAsset(assetId) {
   if (!assetId) return null;
   return getByKey('assets', assetId);
@@ -149,11 +245,17 @@ export async function getAssetUrl(assetId) {
   return url;
 }
 
-export async function deleteBook(bookId) {
+export async function deleteBook(bookId, { keepProgress = false } = {}) {
   const db = await openDB();
-  const tx = db.transaction(['books', 'chapters', 'assets', 'progress'], 'readwrite');
+  const stores = keepProgress
+    ? ['books', 'chapters', 'assets']
+    : ['books', 'chapters', 'assets', 'progress', 'catalog'];
+  const tx = db.transaction(stores, 'readwrite');
   tx.objectStore('books').delete(bookId);
-  tx.objectStore('progress').delete(bookId);
+  if (!keepProgress) {
+    tx.objectStore('progress').delete(bookId);
+    tx.objectStore('catalog').delete(bookId);
+  }
 
   const delByIndex = (storeName) => new Promise((resolve, reject) => {
     const store = tx.objectStore(storeName);
@@ -182,6 +284,117 @@ export async function deleteBook(bookId) {
   await txDone(tx);
 }
 
+// ---------- Legacy v1.0 Random BookID -> Deterministic Fingerprint Migration ----------
+
+export async function migrateLegacyBookFingerprints() {
+  const books = await getAllBooks();
+  let migrated = 0;
+  for (const b of books) {
+    if (b.isDemo || b.id === 'vocab_drill_latest' || (b.id && b.id.startsWith('fp_'))) {
+      if (!b.isDemo && !b.fingerprint) {
+        await updateBook({ ...b, fingerprint: b.id });
+      }
+      continue;
+    }
+    const chapters = await getBookChapters(b.id);
+    if (!chapters.length) continue;
+    const fp = await computeBookFingerprint({ title: b.title, author: b.author, chapters });
+    if (fp === b.id) continue;
+
+    // Move book, chapters, assets, progress, vocab, sessions to deterministic `fp`
+    const existingFpBook = await getBook(fp);
+    if (existingFpBook) continue;
+
+    const oldId = b.id;
+    const assets = await getBookAssets(oldId);
+    const newChapters = chapters.map((ch) => ({ ...ch, id: `${fp}::${ch.index}`, bookId: fp }));
+    const idMap = new Map();
+    const newAssets = assets.map((as, idx) => {
+      const nid = `${fp}::img_${idx}`;
+      idMap.set(as.id, nid);
+      return { ...as, id: nid, bookId: fp };
+    });
+    for (const ch of newChapters) {
+      for (const p of ch.paragraphs || []) {
+        if (p.images?.length) p.images = p.images.map((x) => idMap.get(x) || x);
+        if (p.trailingImages?.length) p.trailingImages = p.trailingImages.map((x) => idMap.get(x) || x);
+      }
+    }
+    const newBook = {
+      ...b,
+      id: fp,
+      fingerprint: fp,
+      coverAssetId: b.coverAssetId ? (idMap.get(b.coverAssetId) || b.coverAssetId) : null,
+    };
+    await saveFullBook({ book: newBook, chapters: newChapters, assets: newAssets });
+
+    const oldProg = await getProgress(oldId);
+    if (oldProg) await saveProgress({ ...oldProg, bookId: fp });
+
+    const allVocab = await getAllVocab();
+    for (const v of allVocab) {
+      if (v.bookId === oldId) await saveVocabItem({ ...v, bookId: fp });
+    }
+    const allSessions = await getAllSessions();
+    for (const s of allSessions) {
+      if (s.bookId === oldId) await addSession({ ...s, bookId: fp });
+    }
+    await deleteBook(oldId, { keepProgress: false });
+    migrated++;
+  }
+  return migrated;
+}
+
+// ---------- Synchronous Hot-Backup (Zero-Loss on F5 / Tab Close) ----------
+
+export function writeHotBackupSync({ progress = null, session = null } = {}) {
+  try {
+    const existing = JSON.parse(localStorage.getItem(HOT_BACKUP_KEY) || '{}');
+    const next = {
+      progress: progress || existing.progress || null,
+      sessions: [...(existing.sessions || [])],
+      savedAt: Date.now(),
+    };
+    if (session && !next.sessions.some((s) => s.id === session.id)) {
+      next.sessions.push(session);
+    }
+    localStorage.setItem(HOT_BACKUP_KEY, JSON.stringify(next));
+  } catch {}
+}
+
+export function clearHotBackupSync() {
+  try { localStorage.removeItem(HOT_BACKUP_KEY); } catch {}
+}
+
+export async function recoverHotBackup() {
+  let raw = null;
+  try { raw = localStorage.getItem(HOT_BACKUP_KEY); } catch {}
+  if (!raw) return false;
+  try {
+    const data = JSON.parse(raw);
+    let recovered = false;
+    if (data.progress?.bookId) {
+      const cur = await getProgress(data.progress.bookId);
+      const merged = mergeProgressRecords(cur, data.progress);
+      if (merged) {
+        await saveProgress(merged);
+        recovered = true;
+      }
+    }
+    for (const ses of data.sessions || []) {
+      if (ses?.id) {
+        await addSession(ses);
+        recovered = true;
+      }
+    }
+    localStorage.removeItem(HOT_BACKUP_KEY);
+    return recovered;
+  } catch {
+    localStorage.removeItem(HOT_BACKUP_KEY);
+    return false;
+  }
+}
+
 // ---------- Progress ----------
 
 export async function getProgress(bookId) {
@@ -196,10 +409,10 @@ export async function getAllProgress() {
 }
 
 export async function saveProgress(prog) {
-  return putOne('progress', { ...prog, updatedAt: Date.now() });
+  return putOne('progress', { ...prog, updatedAt: prog.updatedAt || Date.now() });
 }
 
-// ---------- Vocabulary ----------
+// ---------- Vocabulary (with Tombstone Support for Multi-Device Sync) ----------
 
 export async function getAllVocab() {
   const list = await getAll('vocab');
@@ -207,10 +420,28 @@ export async function getAllVocab() {
 }
 
 export async function saveVocabItem(item) {
+  // Remove tombstone if user re-adds a previously deleted term
+  const norm = (item.normalized || item.term || '').toLowerCase();
+  if (norm) {
+    const tomb = await getDeletedVocabMap();
+    if (tomb[norm]) {
+      delete tomb[norm];
+      await setMeta('deletedVocab', tomb);
+    }
+  }
   return putOne('vocab', item);
 }
 
 export async function deleteVocabItem(id) {
+  const existing = await getByKey('vocab', id);
+  if (existing) {
+    const norm = (existing.normalized || existing.term || '').toLowerCase();
+    if (norm) {
+      const tomb = await getDeletedVocabMap();
+      tomb[norm] = Date.now();
+      await setMeta('deletedVocab', tomb);
+    }
+  }
   return deleteByKey('vocab', id);
 }
 
@@ -242,42 +473,6 @@ export async function putDictCache(key, data) {
   return putOne('dictCache', { key, data, updatedAt: Date.now() });
 }
 
-// ---------- Backup / Restore / Storage Info ----------
-
-export async function exportLearningBackup(settings) {
-  const [progress, vocab, sessions] = await Promise.all([
-    getAll('progress'),
-    getAll('vocab'),
-    getAll('sessions'),
-  ]);
-  return {
-    app: 'BilingualType',
-    schemaVersion: 1,
-    exportedAt: new Date().toISOString(),
-    settings: { ...settings, aiApiKey: '' }, // strip secret API key from exported backup by default
-    progress,
-    vocab,
-    sessions,
-  };
-}
-
-export async function importLearningBackup(payload) {
-  if (!payload || payload.app !== 'BilingualType') {
-    throw new Error('无效的 BilingualType 存档文件');
-  }
-  const db = await openDB();
-  const tx = db.transaction(['progress', 'vocab', 'sessions'], 'readwrite');
-  for (const p of payload.progress || []) tx.objectStore('progress').put(p);
-  for (const v of payload.vocab || []) tx.objectStore('vocab').put(v);
-  for (const s of payload.sessions || []) tx.objectStore('sessions').put(s);
-  await txDone(tx);
-  return {
-    progressCount: (payload.progress || []).length,
-    vocabCount: (payload.vocab || []).length,
-    sessionsCount: (payload.sessions || []).length,
-  };
-}
-
 export async function clearDictCache() {
   const db = await openDB();
   const tx = db.transaction('dictCache', 'readwrite');
@@ -285,28 +480,221 @@ export async function clearDictCache() {
   await txDone(tx);
 }
 
+// ---------- Smart Multi-Device Merge Engine ----------
+
+export function mergeProgressRecords(local, remote) {
+  if (!local) return remote || null;
+  if (!remote) return local;
+
+  const newer = (remote.updatedAt || 0) >= (local.updatedAt || 0) ? remote : local;
+  const completedChapters = {
+    ...(local.completedChapters || {}),
+    ...(remote.completedChapters || {}),
+  };
+
+  const chapterProgress = {};
+  const allKeys = new Set([
+    ...Object.keys(local.chapterProgress || {}),
+    ...Object.keys(remote.chapterProgress || {}),
+  ]);
+  for (const k of allKeys) {
+    const lp = local.chapterProgress?.[k];
+    const rp = remote.chapterProgress?.[k];
+    if (!lp) chapterProgress[k] = rp;
+    else if (!rp) chapterProgress[k] = lp;
+    else {
+      // Keep whichever chapter progress has advanced further (or newer if equal)
+      const lScore = (lp.doneChars || 0) + (lp.pageCompleted ? 1 : 0);
+      const rScore = (rp.doneChars || 0) + (rp.pageCompleted ? 1 : 0);
+      if (rScore > lScore) chapterProgress[k] = rp;
+      else if (lScore > rScore) chapterProgress[k] = lp;
+      else chapterProgress[k] = (remote.updatedAt || 0) >= (local.updatedAt || 0) ? rp : lp;
+    }
+  }
+
+  return {
+    bookId: newer.bookId,
+    chapterIndex: newer.chapterIndex || 0,
+    pageIndex: newer.pageIndex || 0,
+    chapterParaIndex: newer.chapterParaIndex ?? null,
+    paraIndex: newer.paraIndex || 0,
+    charIndex: newer.charIndex || 0,
+    completedChapters,
+    chapterProgress,
+    updatedAt: Math.max(local.updatedAt || 0, remote.updatedAt || 0),
+  };
+}
+
+/**
+ * Build a complete lightweight learning snapshot (for JSON export, Gist sync, and local mirror state).
+ * Includes small pasted/text books inline (<120KB) + lightweight catalog metadata for large EPUBs.
+ */
+export async function exportLearningBackup(settings) {
+  const [books, progress, vocab, sessions, catalog, deletedVocab] = await Promise.all([
+    getAllBooks(),
+    getAll('progress'),
+    getAll('vocab'),
+    getAll('sessions'),
+    getAll('catalog'),
+    getDeletedVocabMap(),
+  ]);
+
+  // Keep catalog up-to-date with all local non-demo books
+  const catalogMap = new Map();
+  for (const c of catalog) catalogMap.set(c.bookId, c);
+  const inlineBooks = [];
+  for (const b of books) {
+    if (b.isDemo || b.id === 'vocab_drill_latest') continue;
+    catalogMap.set(b.id, buildCatalogEntry(b));
+    if (b.isInlineSyncable && (b.totalChars || 0) <= 60000) {
+      const chapters = await getBookChapters(b.id);
+      inlineBooks.push({ book: b, chapters });
+    }
+  }
+
+  return {
+    app: 'BilingualType',
+    schemaVersion: 2,
+    exportedAt: new Date().toISOString(),
+    settings: stripSecretSettings(settings || {}),
+    progress,
+    vocab,
+    deletedVocab,
+    sessions,
+    catalog: [...catalogMap.values()],
+    inlineBooks,
+  };
+}
+
+/**
+ * Smart-merge an imported or remote learning snapshot into IndexedDB (never blindly overwrites newer local progress!).
+ */
+export async function importLearningBackup(payload) {
+  if (!payload || payload.app !== 'BilingualType') {
+    throw new Error('无效的 BilingualType 存档文件');
+  }
+
+  const [localProgressList, localVocabList, localDeleted, localCatalogList, localBooks] = await Promise.all([
+    getAll('progress'),
+    getAll('vocab'),
+    getDeletedVocabMap(),
+    getAll('catalog'),
+    getAllBooks(),
+  ]);
+
+  // 1. Merge deletedVocab tombstones
+  const mergedDeleted = { ...localDeleted };
+  for (const [norm, ts] of Object.entries(payload.deletedVocab || {})) {
+    mergedDeleted[norm] = Math.max(mergedDeleted[norm] || 0, Number(ts) || 0);
+  }
+
+  // 2. Merge progress per bookId
+  const localProgMap = new Map(localProgressList.map((p) => [p.bookId, p]));
+  const mergedProgress = [];
+  for (const rp of payload.progress || []) {
+    if (!rp?.bookId) continue;
+    mergedProgress.push(mergeProgressRecords(localProgMap.get(rp.bookId), rp));
+  }
+
+  // 3. Merge vocab by normalized term, respecting tombstones
+  const vocabByNorm = new Map();
+  for (const v of localVocabList) {
+    const k = (v.normalized || v.term || '').toLowerCase();
+    if (k) vocabByNorm.set(k, v);
+  }
+  const toDeleteVocabIds = [];
+  for (const rv of payload.vocab || []) {
+    const k = (rv.normalized || rv.term || '').toLowerCase();
+    if (!k) continue;
+    const delTs = mergedDeleted[k] || 0;
+    const rTs = rv.updatedAt || rv.createdAt || 0;
+    if (delTs > rTs) continue; // deleted more recently than remote entry
+    const lv = vocabByNorm.get(k);
+    if (!lv || rTs > (lv.updatedAt || lv.createdAt || 0)) {
+      vocabByNorm.set(k, rv);
+    }
+  }
+  // Also prune local items deleted more recently on remote
+  for (const [k, lv] of vocabByNorm.entries()) {
+    const delTs = mergedDeleted[k] || 0;
+    if (delTs > (lv.updatedAt || lv.createdAt || 0)) {
+      toDeleteVocabIds.push(lv.id);
+      vocabByNorm.delete(k);
+    }
+  }
+
+  // 4. Merge catalog entries
+  const catalogMap = new Map(localCatalogList.map((c) => [c.bookId, c]));
+  for (const rc of payload.catalog || []) {
+    if (!rc?.bookId) continue;
+    const lc = catalogMap.get(rc.bookId);
+    if (!lc || (rc.updatedAt || 0) >= (lc.updatedAt || 0)) {
+      catalogMap.set(rc.bookId, rc);
+    }
+  }
+
+  const db = await openDB();
+  const tx = db.transaction(['progress', 'vocab', 'sessions', 'catalog', 'meta'], 'readwrite');
+  for (const p of mergedProgress) tx.objectStore('progress').put(p);
+  for (const id of toDeleteVocabIds) tx.objectStore('vocab').delete(id);
+  for (const v of vocabByNorm.values()) tx.objectStore('vocab').put(v);
+  for (const s of payload.sessions || []) {
+    if (s?.id) tx.objectStore('sessions').put(s);
+  }
+  for (const c of catalogMap.values()) tx.objectStore('catalog').put(c);
+  tx.objectStore('meta').put({ key: 'deletedVocab', value: mergedDeleted, updatedAt: Date.now() });
+  await txDone(tx);
+
+  // 5. Restore inline small pasted books if not already present locally
+  const localBookIds = new Set(localBooks.map((b) => b.id));
+  let inlineRestored = 0;
+  for (const ib of payload.inlineBooks || []) {
+    if (ib?.book?.id && !localBookIds.has(ib.book.id) && ib.chapters?.length) {
+      await saveFullBook({ book: ib.book, chapters: ib.chapters, assets: [] });
+      inlineRestored++;
+    }
+  }
+
+  return {
+    progressCount: mergedProgress.length,
+    vocabCount: vocabByNorm.size,
+    sessionsCount: (payload.sessions || []).length,
+    catalogCount: catalogMap.size,
+    inlineRestored,
+  };
+}
+
 export async function getStorageStats() {
-  const [books, vocab, sessions, dictCache] = await Promise.all([
+  const [books, vocab, sessions, dictCache, catalog] = await Promise.all([
     getAll('books'),
     getAll('vocab'),
     getAll('sessions'),
     getAll('dictCache'),
+    getAll('catalog'),
   ]);
   let usageMB = null;
   let quotaMB = null;
-  if (navigator.storage && navigator.storage.estimate) {
-    try {
-      const est = await navigator.storage.estimate();
-      usageMB = ((est.usage || 0) / (1024 * 1024)).toFixed(2);
-      quotaMB = ((est.quota || 0) / (1024 * 1024)).toFixed(0);
-    } catch {}
+  let persisted = null;
+  if (navigator.storage) {
+    if (navigator.storage.estimate) {
+      try {
+        const est = await navigator.storage.estimate();
+        usageMB = ((est.usage || 0) / (1024 * 1024)).toFixed(2);
+        quotaMB = ((est.quota || 0) / (1024 * 1024)).toFixed(0);
+      } catch {}
+    }
+    if (navigator.storage.persisted) {
+      try { persisted = await navigator.storage.persisted(); } catch {}
+    }
   }
   return {
     booksCount: books.length,
+    catalogCount: catalog.length,
     vocabCount: vocab.length,
     sessionsCount: sessions.length,
     dictCacheCount: dictCache.length,
     usageMB,
     quotaMB,
+    persisted,
   };
 }

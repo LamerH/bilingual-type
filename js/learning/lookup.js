@@ -270,6 +270,7 @@ export async function openLookupPopover({
       state.savedVocab = item;
       const all = await getAllVocab();
       store.setVocabCache(all);
+      window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'vocab' } }));
       showToast(`已加入生词本：${cleanTerm}`, 'success');
       renderPop();
     });

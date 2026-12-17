@@ -4,7 +4,7 @@
  * (parallel / details / popup / swap), plain TXT files, and clipboard text.
  */
 
-import { saveFullBook } from '../db.js';
+import { getProgress, saveFullBook } from '../db.js';
 import { parseEpubFile, parsePlainTextBook } from '../epub/parser.js';
 import { store } from '../store.js';
 import { escapeHtml, formatLabel, langLabel, showToast } from '../utils.js';
@@ -88,8 +88,9 @@ export function renderUploadView(root) {
     progressMsg.textContent = msg;
   };
 
-  const renderPreview = (parsed) => {
+  const renderPreview = async (parsed) => {
     const { book, diagnostics } = parsed;
+    const existingProg = await getProgress(book.id);
     const sampleHtml = (diagnostics.samplePairs || [])
       .map(
         (sp) => `
@@ -122,6 +123,7 @@ export function renderUploadView(root) {
           <span class="badge">约 ${book.totalWords.toLocaleString()} 词</span>
           ${book.isBilingual ? `<span class="badge badge-success">已剥离 ${diagnostics.translatedParaCount} 条对照译文</span>` : ''}
           ${diagnostics.imageAssetsCount ? `<span class="badge">含 ${diagnostics.imageAssetsCount} 张图片</span>` : ''}
+          ${existingProg ? `<span class="badge badge-warn">✨ 自动匹配到已有进度 · 第 ${(existingProg.chapterIndex || 0) + 1} 章</span>` : ''}
         </div>
 
         ${sampleHtml ? `<div style="font-size:12px;color:var(--text-muted);margin-top:8px;">首章抽取预览（已自动清洗角标与注音干扰）：</div>${sampleHtml}` : ''}
@@ -131,9 +133,12 @@ export function renderUploadView(root) {
     const doSave = async (goPractice) => {
       try {
         await saveFullBook(parsed);
+        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: book.id } }));
         showToast(`《${book.title}》已加入本地书架`, 'success');
         if (goPractice) {
-          location.hash = `#/practice/${encodeURIComponent(book.id)}/0/0`;
+          const ch = existingProg?.chapterIndex || 0;
+          const pg = existingProg?.pageIndex || 0;
+          location.hash = `#/practice/${encodeURIComponent(book.id)}/${ch}/${pg}`;
         } else {
           location.hash = `#/book/${encodeURIComponent(book.id)}`;
         }
@@ -154,7 +159,7 @@ export function renderUploadView(root) {
       if (/\.txt$/i.test(file.name)) {
         setProgress(50, '正在读取文本文件…');
         const text = await file.text();
-        const parsed = parsePlainTextBook({
+        const parsed = await parsePlainTextBook({
           title: file.name.replace(/\.txt$/i, ''),
           author: 'TXT 导入',
           rawText: text,
@@ -162,6 +167,7 @@ export function renderUploadView(root) {
         });
         setProgress(100, '读取完成！');
         await saveFullBook(parsed);
+        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
         showToast(`《${parsed.book.title}》已导入`, 'success');
         location.hash = `#/practice/${encodeURIComponent(parsed.book.id)}/0/0`;
         return;
@@ -178,7 +184,7 @@ export function renderUploadView(root) {
         wordsPerPage: wpp,
         onProgress: setProgress,
       });
-      renderPreview(pendingParsed);
+      await renderPreview(pendingParsed);
     } catch (err) {
       console.error(err);
       progressBox.classList.add('hidden');
@@ -200,7 +206,7 @@ export function renderUploadView(root) {
     const rawText = root.querySelector('#paste-body').value;
     const bilingualAlternating = root.querySelector('#paste-bilingual').checked;
     try {
-      const parsed = parsePlainTextBook({
+      const parsed = await parsePlainTextBook({
         title: title || '快速练习文本',
         author: '自定义粘贴',
         rawText,
@@ -208,6 +214,7 @@ export function renderUploadView(root) {
         wordsPerPage: store.settings.wordsPerPage || 280,
       });
       await saveFullBook(parsed);
+      window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
       showToast('已创建练习本，即将进入打字台', 'success');
       location.hash = `#/practice/${encodeURIComponent(parsed.book.id)}/0/0`;
     } catch (err) {

@@ -1,8 +1,17 @@
 /**
- * Bookshelf View (Home / Books) + Demo Seeding.
+ * Bookshelf View (Home / Books) + Demo Seeding + Folder Re-Auth Banner + Ghost Book 1-Click Re-link.
  */
 
-import { getAllBooks, getAllProgress, getAssetUrl, saveFullBook } from '../db.js';
+import {
+  deleteCatalogEntry,
+  getAllBooks,
+  getAllCatalog,
+  getAllProgress,
+  getAssetUrl,
+  saveFullBook,
+} from '../db.js';
+import { parseEpubFile } from '../epub/parser.js';
+import { mirrorAllToFolder, reauthorizeMirrorFolder } from '../sync/folder-mirror.js';
 import { store } from '../store.js';
 import {
   countWords,
@@ -11,6 +20,7 @@ import {
   estimateTypingTime,
   langLabel,
   paginateParagraphs,
+  showToast,
 } from '../utils.js';
 
 const DEMO_SEEDED_KEY = 'bilingualtype_demos_seeded_v1';
@@ -74,6 +84,7 @@ export async function ensureDemoBooksSeeded(force = false) {
 
       const book = {
         id: d.id,
+        fingerprint: d.id,
         title: d.title,
         author: d.author,
         description: d.description,
@@ -105,11 +116,18 @@ function calcBookPct(book, prog) {
   if (!prog || !book.totalChars) return 0;
   let done = 0;
   const chProg = prog.chapterProgress || {};
-  for (const cm of book.chaptersMeta || []) {
-    if (prog.completedChapters && prog.completedChapters[cm.index]) {
-      done += cm.charCount;
-    } else if (chProg[cm.index]) {
-      done += Math.min(cm.charCount, chProg[cm.index].doneChars || 0);
+  if (book.chaptersMeta?.length) {
+    for (const cm of book.chaptersMeta) {
+      if (prog.completedChapters && prog.completedChapters[cm.index]) {
+        done += cm.charCount;
+      } else if (chProg[cm.index]) {
+        done += Math.min(cm.charCount, chProg[cm.index].doneChars || 0);
+      }
+    }
+  } else {
+    // Fallback for ghost catalog entries without chaptersMeta
+    for (const cp of Object.values(chProg)) {
+      done += cp?.doneChars || 0;
     }
   }
   return Math.min(100, Math.round((done / Math.max(1, book.totalChars)) * 100));
@@ -133,9 +151,15 @@ function renderCoverHtml(book, coverUrl) {
 
 export async function renderBooksView(root) {
   await ensureDemoBooksSeeded();
-  const [books, progressMap] = await Promise.all([getAllBooks(), getAllProgress()]);
+  const [books, progressMap, catalog] = await Promise.all([
+    getAllBooks(),
+    getAllProgress(),
+    getAllCatalog(),
+  ]);
 
-  // Resolve cover object URLs
+  const localIds = new Set(books.map((b) => b.id));
+  const ghostBooks = catalog.filter((c) => c.bookId && !localIds.has(c.bookId) && !c.isDemo);
+
   const coverUrls = new Map();
   await Promise.all(
     books.map(async (b) => {
@@ -146,7 +170,7 @@ export async function renderBooksView(root) {
     }),
   );
 
-  // Pick most recently practiced book for Resume Banner
+  // Pick most recently practiced local book for Resume Banner
   let resumeBook = null;
   let resumeProg = null;
   let latestTs = 0;
@@ -176,6 +200,34 @@ export async function renderBooksView(root) {
       }
       return true;
     });
+
+    // 1-Click Folder Re-Authorization Banner (never silently fail after browser restart!)
+    const folderBannerHtml =
+      store.runtime.folderStatus === 'needs-auth'
+        ? `
+          <div class="auth-banner">
+            <div>
+              <strong>📂 本地自动镜像目录「${escapeHtml(store.runtime.folderName)}」需要重新授权</strong>
+              <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">
+                浏览器重启后会出于安全策略收回文件夹写入权限，点击右侧按钮一键恢复自动镜像同步。
+              </div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-banner-reauth">一键重新授权并同步</button>
+          </div>
+        `
+        : '';
+
+    const backupReminderHtml =
+      !folderBannerHtml && store.runtime.needsBackupReminder
+        ? `
+          <div class="auth-banner subtle">
+            <div style="font-size:13px;color:var(--text-muted);">
+              💡 检测到你已积累不少进度与生词，建议开启 <strong>GitHub Gist 云同步</strong> 或绑定本地镜像目录防止清缓存丢失。
+            </div>
+            <a href="#/settings" class="btn btn-sm">去开启防丢保护 →</a>
+          </div>
+        `
+        : '';
 
     const resumeHtml = resumeBook
       ? (() => {
@@ -207,50 +259,82 @@ export async function renderBooksView(root) {
         })()
       : '';
 
-    const cardsHtml = filtered.length
-      ? filtered
-          .map((b) => {
-            const prog = progressMap.get(b.id);
-            const pct = calcBookPct(b, prog);
-            const cov = coverUrls.get(b.id);
-            const langBadge = b.isBilingual
-              ? `<span class="badge badge-accent">${escapeHtml(langLabel(b.language))} ↔ ${escapeHtml(langLabel(b.transLanguage))}</span>`
-              : `<span class="badge badge-blue">${escapeHtml(langLabel(b.language))}</span>`;
-            return `
-              <article class="book-card" data-book-id="${escapeHtml(b.id)}" tabindex="0">
-                <div class="book-cover-stage">
-                  <div class="book-3d">${renderCoverHtml(b, cov)}</div>
-                </div>
-                <h3 class="book-card-title" title="${escapeHtml(b.title)}">${escapeHtml(b.title)}</h3>
-                <div class="book-card-author">${escapeHtml(b.author || 'Unknown')}</div>
-                <div class="book-card-badges">
-                  ${langBadge}
-                  ${b.isDemo ? '<span class="badge">内置示例</span>' : ''}
-                  <span class="badge">${b.chapterCount} 章</span>
-                </div>
-                <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-                <div class="book-card-foot">
-                  <span>${pct > 0 ? `${pct}% 已完成` : '未开始'}</span>
-                  <span>${estimateTypingTime(b.totalWords)}</span>
-                </div>
-              </article>
-            `;
-          })
-          .join('')
-      : `
-        <div class="empty-state" style="grid-column:1/-1;">
-          <h3>书架里还没有匹配的书籍</h3>
-          <p>拖入任意单语或 Bilingual EPUB Studio 合成的双语 EPUB 即可立即开始练习。</p>
-          <a href="#/upload" class="btn btn-primary" style="margin-top:10px;">导入 EPUB / 文本</a>
-        </div>
-      `;
+    const cardsHtml = filtered
+      .map((b) => {
+        const prog = progressMap.get(b.id);
+        const pct = calcBookPct(b, prog);
+        const cov = coverUrls.get(b.id);
+        const langBadge = b.isBilingual
+          ? `<span class="badge badge-accent">${escapeHtml(langLabel(b.language))} ↔ ${escapeHtml(langLabel(b.transLanguage))}</span>`
+          : `<span class="badge badge-blue">${escapeHtml(langLabel(b.language))}</span>`;
+        return `
+          <article class="book-card" data-book-id="${escapeHtml(b.id)}" tabindex="0">
+            <div class="book-cover-stage">
+              <div class="book-3d">${renderCoverHtml(b, cov)}</div>
+            </div>
+            <h3 class="book-card-title" title="${escapeHtml(b.title)}">${escapeHtml(b.title)}</h3>
+            <div class="book-card-author">${escapeHtml(b.author || 'Unknown')}</div>
+            <div class="book-card-badges">
+              ${langBadge}
+              ${b.isDemo ? '<span class="badge">内置示例</span>' : ''}
+              <span class="badge">${b.chapterCount} 章</span>
+            </div>
+            <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+            <div class="book-card-foot">
+              <span>${pct > 0 ? `${pct}% 已完成` : '未开始'}</span>
+              <span>${estimateTypingTime(b.totalWords)}</span>
+            </div>
+          </article>
+        `;
+      })
+      .join('');
+
+    // Ghost Books synced from cloud catalog (click to re-link local EPUB instantaneously!)
+    const ghostHtml = ghostBooks.length
+      ? `
+        <section style="margin-top:34px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;">
+            <h2 class="section-label" style="margin:0;">☁️ 云端书架记录 · 待载入本地原文件 (${ghostBooks.length})</h2>
+            <span style="font-size:12px;color:var(--text-muted);">点击任意书籍选择原 .epub 文件，指纹匹配后自动续接全部进度与生词</span>
+          </div>
+          <div class="books-grid">
+            ${ghostBooks
+              .map((g) => {
+                const prog = progressMap.get(g.bookId);
+                const pct = calcBookPct(g, prog);
+                return `
+                  <article class="book-card ghost-card" data-ghost-id="${escapeHtml(g.bookId)}" tabindex="0">
+                    <button type="button" class="ghost-dismiss" data-dismiss-ghost="${escapeHtml(g.bookId)}" title="移除此云端记录">✕</button>
+                    <div class="book-cover-stage">
+                      <div class="book-3d" style="opacity:0.78;">${renderCoverHtml(g, null)}</div>
+                    </div>
+                    <h3 class="book-card-title" title="${escapeHtml(g.title)}">${escapeHtml(g.title)}</h3>
+                    <div class="book-card-author">${escapeHtml(g.author || 'Unknown')}</div>
+                    <div class="book-card-badges">
+                      <span class="badge badge-warn">☁️ 进度 ${pct}%</span>
+                      <span class="badge">点此载入原书</span>
+                    </div>
+                    ${g.sourceFileName ? `<div style="font-size:11px;color:var(--text-faint);margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(g.sourceFileName)}">原文件：${escapeHtml(g.sourceFileName)}</div>` : ''}
+                    <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+                  </article>
+                `;
+              })
+              .join('')}
+          </div>
+          <input type="file" id="ghost-relink-input" accept=".epub,application/epub+zip" class="hidden" />
+        </section>
+      `
+      : '';
 
     root.innerHTML = `
       <div class="container">
+        ${folderBannerHtml}
+        ${backupReminderHtml}
+
         <div class="page-header">
           <div>
             <h1 class="page-title">我的书架</h1>
-            <p class="page-subtitle">纯本地运行 · 原生剥离双语轻小说译文为可切换字幕 · 自动分页护眼练习</p>
+            <p class="page-subtitle">纯本地运行 · 内容指纹防丢 · 支持 GitHub Gist 云同步与本地目录自动镜像</p>
           </div>
           <a href="#/upload" class="btn btn-primary">+ 导入 EPUB / 文本</a>
         </div>
@@ -270,9 +354,36 @@ export async function renderBooksView(root) {
           </div>
         </div>
 
-        <section class="books-grid">${cardsHtml}</section>
+        <section class="books-grid">
+          ${
+            cardsHtml ||
+            `<div class="empty-state" style="grid-column:1/-1;">
+              <h3>书架里还没有匹配的书籍</h3>
+              <p>拖入任意单语或 Bilingual EPUB Studio 合成的双语 EPUB 即可立即开始练习。</p>
+              <a href="#/upload" class="btn btn-primary" style="margin-top:10px;">导入 EPUB / 文本</a>
+            </div>`
+          }
+        </section>
+
+        ${ghostHtml}
       </div>
     `;
+
+    root.querySelector('#btn-banner-reauth')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = '授权同步中…';
+      try {
+        await reauthorizeMirrorFolder();
+        await mirrorAllToFolder(store.settings);
+        showToast('本地镜像目录已恢复自动同步！', 'success');
+        render();
+      } catch (err) {
+        showToast(err.message, 'error', 3600);
+        btn.disabled = false;
+        btn.textContent = '一键重新授权并同步';
+      }
+    });
 
     root.querySelectorAll('#shelf-filters .pill').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -294,10 +405,58 @@ export async function renderBooksView(root) {
       });
     }
 
-    root.querySelectorAll('.book-card').forEach((card) => {
+    root.querySelectorAll('.book-card:not(.ghost-card)').forEach((card) => {
       const go = () => { location.hash = `#/book/${encodeURIComponent(card.dataset.bookId)}`; };
       card.addEventListener('click', go);
       card.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    });
+
+    // Ghost card 1-click re-link flow
+    const relinkInput = root.querySelector('#ghost-relink-input');
+    let targetGhostId = null;
+
+    root.querySelectorAll('.ghost-dismiss').forEach((btn) => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        await deleteCatalogEntry(btn.dataset.dismissGhost);
+        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'catalog' } }));
+        renderBooksView(root);
+      });
+    });
+
+    root.querySelectorAll('.ghost-card').forEach((card) => {
+      card.addEventListener('click', () => {
+        targetGhostId = card.dataset.ghostId;
+        if (relinkInput) {
+          relinkInput.value = '';
+          relinkInput.click();
+        }
+      });
+    });
+
+    relinkInput?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        showToast(`正在解析并匹配《${file.name}》…`, 'info', 2000);
+        const buf = await file.arrayBuffer();
+        const parsed = await parseEpubFile(buf, {
+          fileName: file.name,
+          wordsPerPage: store.settings.wordsPerPage || 280,
+        });
+        await saveFullBook(parsed);
+        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
+
+        const matched = parsed.book.id === targetGhostId;
+        if (matched) {
+          showToast(`指纹匹配成功！已自动恢复《${parsed.book.title}》的全部进度`, 'success', 3400);
+        } else {
+          showToast(`已导入《${parsed.book.title}》（若与云端记录不一致，已作为新书上架）`, 'info', 3400);
+        }
+        location.hash = `#/book/${encodeURIComponent(parsed.book.id)}`;
+      } catch (err) {
+        showToast(`载入失败：${err.message}`, 'error', 4000);
+      }
     });
   };
 

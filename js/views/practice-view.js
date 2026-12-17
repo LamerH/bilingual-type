@@ -3,7 +3,16 @@
  * + Virtual Keyboard + Sound Synth + Click/Select Lookup + TTS + IME Support.
  */
 
-import { addSession, getBook, getChapter, getProgress, saveProgress, updateBook } from '../db.js';
+import {
+  addSession,
+  clearHotBackupSync,
+  getBook,
+  getChapter,
+  getProgress,
+  saveProgress,
+  updateBook,
+  writeHotBackupSync,
+} from '../db.js';
 import { closeLookupPopover, openLookupPopover } from '../learning/lookup.js';
 import { tts } from '../learning/tts.js';
 import { closeVocabDrawer, openVocabDrawer } from '../learning/vocab.js';
@@ -49,24 +58,44 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
 
   const wpp = store.settings.wordsPerPage || 280;
   const pages = paginateParagraphs(chapter.paragraphs, wpp);
-  const safePageIdx = Math.max(0, Math.min(pages.length - 1, Number(pageIndex) || 0));
-  const curPage = pages[safePageIdx];
 
   let prog = (await getProgress(bookId)) || {
     bookId,
     chapterIndex: safeChIdx,
-    pageIndex: safePageIdx,
+    pageIndex: 0,
+    chapterParaIndex: 0,
     paraIndex: 0,
     charIndex: 0,
     completedChapters: {},
     chapterProgress: {},
   };
 
+  const savedChProg = prog.chapterProgress?.[safeChIdx];
+  let resolvedPageIdx = Number(pageIndex);
+  // If wordsPerPage changed since last save, locate the page that owns the absolute `chapterParaIndex`!
+  if (
+    savedChProg &&
+    savedChProg.chapterParaIndex != null &&
+    !savedChProg.pageCompleted &&
+    savedChProg.wordsPerPageUsed &&
+    savedChProg.wordsPerPageUsed !== wpp &&
+    resolvedPageIdx === (savedChProg.pageIndex || 0)
+  ) {
+    const foundPg = pages.findIndex(
+      (pg) => savedChProg.chapterParaIndex >= pg.startPara && savedChProg.chapterParaIndex <= pg.endPara,
+    );
+    if (foundPg >= 0) resolvedPageIdx = foundPg;
+  }
+
+  const safePageIdx = Math.max(0, Math.min(pages.length - 1, resolvedPageIdx || 0));
+  const curPage = pages[safePageIdx];
+
   let mode = initialMode === 'reading' ? 'reading' : 'typing';
   let isFocused = true;
   let lookupOpen = false;
   let composing = false;
   let sessionSaved = false;
+  let activeSessionId = uid('ses');
   let saveTimer = null;
   let metricsTimer = null;
 
@@ -77,10 +106,17 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
     requireEnterForNewline: store.settings.requireEnterForNewline,
   });
 
-  // Restore saved cursor if matching this exact chapter & page
-  const savedChProg = prog.chapterProgress?.[safeChIdx];
-  if (savedChProg && savedChProg.pageIndex === safePageIdx && !savedChProg.pageCompleted) {
-    engine.restorePosition(savedChProg.paraIndex || 0, savedChProg.charIndex || 0);
+  // Restore saved cursor using absolute `chapterParaIndex` first (pagination-resilient!), falling back to local `paraIndex`
+  if (savedChProg && !savedChProg.pageCompleted) {
+    if (
+      savedChProg.chapterParaIndex != null &&
+      savedChProg.chapterParaIndex >= curPage.startPara &&
+      savedChProg.chapterParaIndex <= curPage.endPara
+    ) {
+      engine.restorePosition(savedChProg.chapterParaIndex - curPage.startPara, savedChProg.charIndex || 0);
+    } else if (savedChProg.pageIndex === safePageIdx) {
+      engine.restorePosition(savedChProg.paraIndex || 0, savedChProg.charIndex || 0);
+    }
   }
 
   const subModeInfo = () => SUBTITLE_MODES.find((m) => m.id === store.settings.subtitleMode) || SUBTITLE_MODES[1];
@@ -243,46 +279,43 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
     return Math.min(chapter.charCount, charsBeforePage + engine.cursor);
   };
 
-  const persistProgress = async (pageCompleted = false) => {
+  const buildProgressSnapshot = (pageCompleted = false) => {
     const chDone = computeChapterDoneChars();
     const isLastPageOfCh = safePageIdx === pages.length - 1;
+    const chapterParaIndex = curPage.startPara + engine.currentParaIndex;
     const chProg = { ...(prog.chapterProgress || {}) };
     chProg[safeChIdx] = {
       doneChars: pageCompleted && isLastPageOfCh ? chapter.charCount : chDone,
       totalChars: chapter.charCount,
       pageIndex: safePageIdx,
+      chapterParaIndex,
       paraIndex: engine.currentParaIndex,
       charIndex: engine.currentCharInPara,
+      wordsPerPageUsed: wpp,
       pageCompleted,
     };
     const completedChapters = { ...(prog.completedChapters || {}) };
     if (pageCompleted && isLastPageOfCh) {
       completedChapters[safeChIdx] = true;
     }
-    prog = {
+    return {
       bookId: book.id,
       chapterIndex: safeChIdx,
       pageIndex: safePageIdx,
+      chapterParaIndex,
       paraIndex: engine.currentParaIndex,
       charIndex: engine.currentCharInPara,
       completedChapters,
       chapterProgress: chProg,
+      updatedAt: Date.now(),
     };
-    await saveProgress(prog);
   };
 
-  const scheduleProgressSave = () => {
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => { persistProgress(false).catch(() => {}); }, 1200);
-  };
-
-  const recordSessionIfNeeded = async () => {
-    if (sessionSaved) return;
+  const buildSessionSnapshot = () => {
     const m = engine.getMetrics();
-    if (engine.totalKeystrokes < 15 || m.durationSec < 3) return;
-    sessionSaved = true;
-    await addSession({
-      id: uid('ses'),
+    if (engine.totalKeystrokes < 10 || m.durationSec < 2) return null;
+    return {
+      id: activeSessionId,
       bookId: book.id,
       bookTitle: book.title,
       chapterIndex: safeChIdx,
@@ -295,8 +328,54 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
       wpm: m.wpm,
       acc: m.acc,
       errorKeys: { ...engine.errorKeys },
-    });
+    };
   };
+
+  const persistProgress = async (pageCompleted = false) => {
+    prog = buildProgressSnapshot(pageCompleted);
+    await saveProgress(prog);
+    clearHotBackupSync();
+    window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'progress', bookId: book.id } }));
+  };
+
+  const scheduleProgressSave = () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => { persistProgress(false).catch(() => {}); }, 600);
+  };
+
+  const recordSessionIfNeeded = async () => {
+    if (sessionSaved) return;
+    const ses = buildSessionSnapshot();
+    if (!ses) return;
+    sessionSaved = true;
+    await addSession(ses);
+    window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'session', bookId: book.id } }));
+  };
+
+  // Zero-loss synchronous flush on tab hide / F5 refresh / tab close
+  const flushSyncBeforeExit = () => {
+    if (engine.totalKeystrokes === 0 && engine.cursor === 0) return;
+    engine.pause();
+    const progSnap = buildProgressSnapshot(engine.isFinished);
+    const sesSnap = sessionSaved ? null : buildSessionSnapshot();
+    writeHotBackupSync({ progress: progSnap, session: sesSnap });
+    // Also attempt async IDB write immediately (succeeds on visibilitychange; hot-backup covers abrupt close)
+    saveProgress(progSnap).then(() => {
+      if (!sesSnap) clearHotBackupSync();
+    }).catch(() => {});
+    if (sesSnap) {
+      sessionSaved = true;
+      addSession(sesSnap).then(() => clearHotBackupSync()).catch(() => {});
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'hidden') flushSyncBeforeExit();
+  };
+  const onPageHide = () => flushSyncBeforeExit();
+  document.addEventListener('visibilitychange', onVisibilityChange);
+  window.addEventListener('pagehide', onPageHide);
+  window.addEventListener('beforeunload', onPageHide);
 
   const updateMetricsUI = () => {
     if (mode === 'reading') {
@@ -750,6 +829,9 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
     window.removeEventListener('keyup', onKeyUp);
     window.removeEventListener('blur', onWinBlur);
     window.removeEventListener('resize', onWinResize);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pagehide', onPageHide);
+    window.removeEventListener('beforeunload', onPageHide);
     store.removeEventListener('vocab', onVocabUpdated);
   };
 }
