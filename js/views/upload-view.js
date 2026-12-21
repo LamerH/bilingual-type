@@ -1,5 +1,5 @@
 /**
- * Upload & Paste Import View.
+ * Upload & Paste Import View (supports single interactive preview & multi-file batch import).
  * Native zero-server parsing for single-language EPUBs, bilingual-epub-studio outputs
  * (parallel / details / popup / swap), plain TXT files, and clipboard text.
  */
@@ -9,15 +9,18 @@ import { parseEpubFile, parsePlainTextBook } from '../epub/parser.js';
 import { store } from '../store.js';
 import { escapeHtml, formatLabel, langLabel, showToast } from '../utils.js';
 
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
 export function renderUploadView(root) {
   let pendingParsed = null;
+  let isBatchRunning = false;
 
   root.innerHTML = `
     <div class="container">
       <div class="page-header">
         <div>
           <h1 class="page-title">导入书籍与练习文本</h1>
-          <p class="page-subtitle">全部文件仅在浏览器本地内存中解析并存入 IndexedDB，绝不上传至任何服务器</p>
+          <p class="page-subtitle">支持单本预览导入与多文件批量导入 · 全部文件仅在浏览器本地解析，绝不上传服务器</p>
         </div>
       </div>
 
@@ -25,14 +28,14 @@ export function renderUploadView(root) {
         <!-- Left: File Dropzone -->
         <div>
           <div class="dropzone" id="epub-dropzone">
-            <input type="file" id="epub-file-input" accept=".epub,.txt,application/epub+zip,text/plain" />
+            <input type="file" id="epub-file-input" accept=".epub,.txt,application/epub+zip,text/plain" multiple />
             <div class="dropzone-icon">
               <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8">
                 <path d="M12 16V5m0 0-4.5 4.5M12 5l4.5 4.5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
               </svg>
             </div>
-            <h3>拖入或选择 .epub / .txt 文件</h3>
-            <p>自动识别单语外文书 &amp; Bilingual EPUB Studio 全部 4 种双语格式（上下对照 / 折叠 / EPUB3 弹窗 / 换芯）</p>
+            <h3>拖入或选择 .epub / .txt 文件（支持批量多选）</h3>
+            <p>单本导入可预览剥离效果；一次选择或拖入 <strong>2 个及以上文件</strong> 将自动启动顺序批量导入队列</p>
             <div id="parse-progress" class="hidden" style="margin-top:16px;">
               <div class="progress-bar"><div class="progress-fill" id="parse-fill" style="width:0%"></div></div>
               <div id="parse-msg" style="font-size:12.5px;color:var(--accent);margin-top:6px;">准备解析…</div>
@@ -151,7 +154,7 @@ export function renderUploadView(root) {
     previewSlot.querySelector('#btn-confirm-detail')?.addEventListener('click', () => doSave(false));
   };
 
-  const handleFile = async (file) => {
+  const handleSingleFile = async (file) => {
     if (!file) return;
     previewSlot.innerHTML = '';
     try {
@@ -192,13 +195,175 @@ export function renderUploadView(root) {
     }
   };
 
-  fileInput.addEventListener('change', (e) => handleFile(e.target.files[0]));
+  const handleBatchFiles = async (fileList) => {
+    if (isBatchRunning) {
+      showToast('当前正在批量导入中，请稍候…', 'info');
+      return;
+    }
+    isBatchRunning = true;
+    const files = [...fileList];
+    const wpp = store.settings.wordsPerPage || 280;
+    const items = files.map((file, idx) => ({
+      idx,
+      file,
+      status: 'pending', // 'pending' | 'parsing' | 'done' | 'error'
+      title: file.name,
+      bookId: '',
+      meta: '',
+      matchedProgress: false,
+      error: '',
+    }));
+
+    const renderBatchPanel = (finished = false) => {
+      const doneCount = items.filter((it) => it.status === 'done').length;
+      const errCount = items.filter((it) => it.status === 'error').length;
+      const processed = doneCount + errCount;
+      const pct = Math.round((processed / Math.max(1, items.length)) * 100);
+      setProgress(
+        pct,
+        finished
+          ? `批量导入完成：成功 ${doneCount} 本${errCount ? `，失败 ${errCount} 本` : ''}`
+          : `正在批量导入 ${Math.min(processed + 1, items.length)} / ${items.length}…`,
+      );
+
+      previewSlot.innerHTML = `
+        <div class="import-preview">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px;">
+            <div>
+              <div style="font-size:11.5px;color:var(--accent);font-weight:700;letter-spacing:0.1em;">
+                ${finished ? '批量导入完成' : '正在顺序解析与上架…'}
+              </div>
+              <h3 style="margin:3px 0 0;color:var(--text-strong);font-size:16.5px;">
+                成功 ${doneCount} / ${items.length} 本${errCount ? ` · 失败 ${errCount} 本` : ''}
+              </h3>
+            </div>
+            ${
+              finished
+                ? `<div style="display:flex;gap:8px;">
+                    <a href="#/books" class="btn btn-primary btn-sm">前往书架查看全部 →</a>
+                  </div>`
+                : ''
+            }
+          </div>
+
+          <div class="batch-list">
+            ${items
+              .map((it) => {
+                const icon =
+                  it.status === 'done'
+                    ? '<span class="badge badge-success">✓ 已上架</span>'
+                    : it.status === 'error'
+                      ? '<span class="badge" style="color:var(--error);border-color:rgba(248,113,113,0.4);">✕ 失败</span>'
+                      : it.status === 'parsing'
+                        ? '<span class="badge badge-blue">解析中…</span>'
+                        : '<span class="badge">等待中</span>';
+                const titleNode =
+                  it.status === 'done' && it.bookId
+                    ? `<a href="#/book/${encodeURIComponent(it.bookId)}" class="batch-title">${escapeHtml(it.title)}</a>`
+                    : `<span class="batch-title">${escapeHtml(it.title)}</span>`;
+                return `
+                  <div class="batch-row status-${it.status}">
+                    <div class="batch-info">
+                      ${titleNode}
+                      <div class="batch-sub">
+                        ${
+                          it.status === 'error'
+                            ? `<span style="color:var(--error);">${escapeHtml(it.error)}</span>`
+                            : escapeHtml(it.meta || it.file.name)
+                        }
+                        ${it.matchedProgress ? ' · <strong style="color:var(--warn);">✨ 已自动恢复原有进度</strong>' : ''}
+                      </div>
+                    </div>
+                    ${icon}
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+    };
+
+    renderBatchPanel(false);
+
+    try {
+      for (const it of items) {
+        it.status = 'parsing';
+        renderBatchPanel(false);
+        await tick();
+
+        try {
+          const name = it.file.name;
+          let parsed = null;
+          if (/\.epub$/i.test(name)) {
+            const buf = await it.file.arrayBuffer();
+            parsed = await parseEpubFile(buf, { fileName: name, wordsPerPage: wpp });
+          } else if (/\.txt$/i.test(name)) {
+            const text = await it.file.text();
+            parsed = await parsePlainTextBook({
+              title: name.replace(/\.txt$/i, ''),
+              author: 'TXT 导入',
+              rawText: text,
+              wordsPerPage: wpp,
+            });
+          } else {
+            throw new Error('不支持的文件格式（仅支持 .epub / .txt）');
+          }
+
+          const existingProg = await getProgress(parsed.book.id);
+          await saveFullBook(parsed);
+          window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
+
+          it.status = 'done';
+          it.bookId = parsed.book.id;
+          it.title = parsed.book.title;
+          it.matchedProgress = !!existingProg;
+          const langPair = parsed.book.isBilingual
+            ? `${langLabel(parsed.book.language)} ↔ ${langLabel(parsed.book.transLanguage)}`
+            : `${langLabel(parsed.book.language)} 单语`;
+          it.meta = `${langPair} · ${formatLabel(parsed.book.bilingualFormat)} · ${parsed.book.chapterCount} 章 / ${parsed.book.totalPages} 页`;
+        } catch (err) {
+          it.status = 'error';
+          it.error = err.message || '解析失败';
+        }
+
+        renderBatchPanel(false);
+        await tick();
+      }
+
+      renderBatchPanel(true);
+      const ok = items.filter((i) => i.status === 'done').length;
+      const fail = items.length - ok;
+      showToast(
+        `批量导入完成：成功上架 ${ok} 本${fail ? `（${fail} 本失败）` : ''}`,
+        fail && !ok ? 'error' : 'success',
+        3600,
+      );
+    } finally {
+      isBatchRunning = false;
+    }
+  };
+
+  const handleFiles = (fileList) => {
+    if (!fileList || !fileList.length) return;
+    if (fileList.length === 1) {
+      handleSingleFile(fileList[0]);
+    } else {
+      handleBatchFiles(fileList);
+    }
+  };
+
+  fileInput.addEventListener('change', (e) => {
+    const files = [...(e.target.files || [])];
+    fileInput.value = '';
+    handleFiles(files);
+  });
   dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('dragover'); });
   dz.addEventListener('dragleave', () => dz.classList.remove('dragover'));
   dz.addEventListener('drop', (e) => {
     e.preventDefault();
     dz.classList.remove('dragover');
-    if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]);
+    if (e.dataTransfer.files?.length) handleFiles([...e.dataTransfer.files]);
   });
 
   root.querySelector('#btn-create-paste')?.addEventListener('click', async () => {

@@ -336,7 +336,7 @@ export async function renderBooksView(root) {
             <h1 class="page-title">我的书架</h1>
             <p class="page-subtitle">纯本地运行 · 内容指纹防丢 · 支持 GitHub Gist 云同步与本地目录自动镜像</p>
           </div>
-          <a href="#/upload" class="btn btn-primary">+ 导入 EPUB / 文本</a>
+          <a href="#/upload" class="btn btn-primary">+ 导入 / 批量导入</a>
         </div>
 
         ${resumeHtml}
