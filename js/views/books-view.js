@@ -112,8 +112,8 @@ export async function ensureDemoBooksSeeded(force = false) {
   }
 }
 
-function calcBookPct(book, prog) {
-  if (!prog || !book.totalChars) return 0;
+function calcBookProgress(book, prog) {
+  if (!prog || !book.totalChars) return { doneChars: 0, rawPct: 0, pctInt: 0, barPct: 0, label: '未开始' };
   let done = 0;
   const chProg = prog.chapterProgress || {};
   if (book.chaptersMeta?.length) {
@@ -125,12 +125,28 @@ function calcBookPct(book, prog) {
       }
     }
   } else {
-    // Fallback for ghost catalog entries without chaptersMeta
     for (const cp of Object.values(chProg)) {
       done += cp?.doneChars || 0;
     }
   }
-  return Math.min(100, Math.round((done / Math.max(1, book.totalChars)) * 100));
+  const hasAny = done > 0 || (prog.chapterIndex || 0) > 0 || (prog.pageIndex || 0) > 0 || (prog.charIndex || 0) > 0;
+  const rawPct = Math.min(100, (done / Math.max(1, book.totalChars)) * 100);
+  const pctInt = Math.min(100, Math.round(rawPct));
+  let label = '未开始';
+  let barPct = 0;
+  if (hasAny) {
+    if (rawPct >= 1) {
+      label = `${pctInt}% 已完成`;
+      barPct = pctInt;
+    } else if (rawPct >= 0.1) {
+      label = `${rawPct.toFixed(1)}% 进行中`;
+      barPct = 2;
+    } else {
+      label = '<0.1% 进行中';
+      barPct = 2;
+    }
+  }
+  return { doneChars: done, rawPct, pctInt, barPct, label };
 }
 
 function renderCoverHtml(book, coverUrl) {
@@ -231,7 +247,7 @@ export async function renderBooksView(root) {
 
     const resumeHtml = resumeBook
       ? (() => {
-          const pct = calcBookPct(resumeBook, resumeProg);
+          const pInfo = calcBookProgress(resumeBook, resumeProg);
           const chMeta = (resumeBook.chaptersMeta || [])[resumeProg.chapterIndex || 0];
           const chTitle = chMeta ? chMeta.title : `Chapter ${(resumeProg.chapterIndex || 0) + 1}`;
           const pageNo = (resumeProg.pageIndex || 0) + 1;
@@ -245,7 +261,7 @@ export async function renderBooksView(root) {
                     : `<div class="resume-thumb" style="background:${coverGradient(resumeBook.title)};display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:13px;">${escapeHtml(langLabel(resumeBook.language))}</div>`
                 }
                 <div class="resume-info">
-                  <div class="resume-kicker">继续上次进度 · ${pct}%</div>
+                  <div class="resume-kicker">继续上次进度 · ${escapeHtml(pInfo.label)}</div>
                   <div class="resume-title">${escapeHtml(resumeBook.title)}</div>
                   <div class="resume-meta">${escapeHtml(chTitle)} · 第 ${pageNo} 页</div>
                 </div>
@@ -262,7 +278,7 @@ export async function renderBooksView(root) {
     const cardsHtml = filtered
       .map((b) => {
         const prog = progressMap.get(b.id);
-        const pct = calcBookPct(b, prog);
+        const pInfo = calcBookProgress(b, prog);
         const cov = coverUrls.get(b.id);
         const langBadge = b.isBilingual
           ? `<span class="badge badge-accent">${escapeHtml(langLabel(b.language))} ↔ ${escapeHtml(langLabel(b.transLanguage))}</span>`
@@ -279,9 +295,9 @@ export async function renderBooksView(root) {
               ${b.isDemo ? '<span class="badge">内置示例</span>' : ''}
               <span class="badge">${b.chapterCount} 章</span>
             </div>
-            <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+            <div class="progress-bar"><div class="progress-fill" style="width:${pInfo.barPct}%"></div></div>
             <div class="book-card-foot">
-              <span>${pct > 0 ? `${pct}% 已完成` : '未开始'}</span>
+              <span>${escapeHtml(pInfo.label)}</span>
               <span>${estimateTypingTime(b.totalWords)}</span>
             </div>
           </article>
@@ -301,7 +317,7 @@ export async function renderBooksView(root) {
             ${ghostBooks
               .map((g) => {
                 const prog = progressMap.get(g.bookId);
-                const pct = calcBookPct(g, prog);
+                const pInfo = calcBookProgress(g, prog);
                 return `
                   <article class="book-card ghost-card" data-ghost-id="${escapeHtml(g.bookId)}" tabindex="0">
                     <button type="button" class="ghost-dismiss" data-dismiss-ghost="${escapeHtml(g.bookId)}" title="移除此云端记录">✕</button>
@@ -311,11 +327,11 @@ export async function renderBooksView(root) {
                     <h3 class="book-card-title" title="${escapeHtml(g.title)}">${escapeHtml(g.title)}</h3>
                     <div class="book-card-author">${escapeHtml(g.author || 'Unknown')}</div>
                     <div class="book-card-badges">
-                      <span class="badge badge-warn">☁️ 进度 ${pct}%</span>
+                      <span class="badge badge-warn">☁️ ${escapeHtml(pInfo.label)}</span>
                       <span class="badge">点此载入原书</span>
                     </div>
                     ${g.sourceFileName ? `<div style="font-size:11px;color:var(--text-faint);margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(g.sourceFileName)}">原文件：${escapeHtml(g.sourceFileName)}</div>` : ''}
-                    <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+                    <div class="progress-bar"><div class="progress-fill" style="width:${pInfo.barPct}%"></div></div>
                   </article>
                 `;
               })

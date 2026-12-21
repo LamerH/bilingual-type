@@ -100,8 +100,9 @@ function updateTopbarSyncPill() {
 
 async function renderRoute() {
   if (typeof currentCleanup === 'function') {
-    try { currentCleanup(); } catch {}
+    const fn = currentCleanup;
     currentCleanup = null;
+    try { await fn(); } catch {}
   }
   closeLookupPopover();
   closeVocabDrawer();

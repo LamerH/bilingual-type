@@ -55,7 +55,10 @@ export async function renderDetailView(root, bookId) {
     const cp = prog?.chapterProgress?.[ch.index];
     const isCompleted = !!prog?.completedChapters?.[ch.index];
     const doneChars = isCompleted ? ch.charCount : Math.min(ch.charCount, cp?.doneChars || 0);
-    const pct = ch.charCount ? Math.round((doneChars / ch.charCount) * 100) : 0;
+    const rawPct = ch.charCount ? (doneChars / ch.charCount) * 100 : 0;
+    const pct = Math.round(rawPct);
+    const pctLabel = doneChars > 0 && rawPct < 1 ? '<1%' : `${pct}%`;
+    const barPct = doneChars > 0 && rawPct < 2 ? 2 : pct;
     let lastPageIndex = cp?.pageIndex || 0;
     if (cp && cp.chapterParaIndex != null && !cp.pageCompleted) {
       const found = pages.findIndex((pg) => cp.chapterParaIndex >= pg.startPara && cp.chapterParaIndex <= pg.endPara);
@@ -65,6 +68,8 @@ export async function renderDetailView(root, bookId) {
       ch,
       pageCount,
       pct,
+      pctLabel,
+      barPct,
       isCompleted,
       lastPageIndex,
     };
@@ -97,9 +102,9 @@ export async function renderDetailView(root, bookId) {
           <div class="chapter-right">
             <div class="chapter-pages">${r.pageCount} pages</div>
             <div class="chapter-mini-bar">
-              <div class="progress-bar"><div class="progress-fill" style="width:${r.pct}%"></div></div>
+              <div class="progress-bar"><div class="progress-fill" style="width:${r.barPct}%"></div></div>
             </div>
-            <div class="chapter-pct">${r.pct}%</div>
+            <div class="chapter-pct">${r.pctLabel}</div>
           </div>
         </div>
       `;

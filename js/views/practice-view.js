@@ -816,12 +816,10 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
 
   await renderMode();
 
-  // Cleanup hook when leaving this route
-  return () => {
+  // Cleanup hook when leaving this route (awaited by main.js so Bookshelf immediately reflects latest chars)
+  return async () => {
     if (saveTimer) clearTimeout(saveTimer);
     if (metricsTimer) clearInterval(metricsTimer);
-    persistProgress(engine.isFinished).catch(() => {});
-    recordSessionIfNeeded().catch(() => {});
     closeLookupPopover();
     closeVocabDrawer();
     tts.stop();
@@ -833,5 +831,9 @@ export async function renderPracticeView(root, { bookId, chapterIndex = 0, pageI
     window.removeEventListener('pagehide', onPageHide);
     window.removeEventListener('beforeunload', onPageHide);
     store.removeEventListener('vocab', onVocabUpdated);
+    if (engine.totalKeystrokes > 0 || engine.cursor > 0) {
+      await persistProgress(engine.isFinished).catch(() => {});
+      await recordSessionIfNeeded().catch(() => {});
+    }
   };
 }
