@@ -4,6 +4,7 @@
  * (parallel / details / popup / swap), plain TXT files, and clipboard text.
  */
 
+import { assignBooksToCollection, getCollections } from '../collections.js';
 import { getProgress, saveFullBook } from '../db.js';
 import { parseEpubFile, parsePlainTextBook } from '../epub/parser.js';
 import { store } from '../store.js';
@@ -11,9 +12,11 @@ import { escapeHtml, formatLabel, langLabel, showToast } from '../utils.js';
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-export function renderUploadView(root) {
+export async function renderUploadView(root) {
   let pendingParsed = null;
   let isBatchRunning = false;
+  const collections = await getCollections();
+  let targetFolderId = '';
 
   root.innerHTML = `
     <div class="container">
@@ -27,6 +30,19 @@ export function renderUploadView(root) {
       <div class="upload-grid">
         <!-- Left: File Dropzone -->
         <div>
+          ${
+            collections.length
+              ? `
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;padding:10px 14px;border-radius:var(--radius-md);background:var(--bg-elevated);border:1px solid var(--border);">
+                  <label for="upload-target-folder" style="font-size:13px;color:var(--text-muted);white-space:nowrap;">📁 导入后自动归入合集</label>
+                  <select class="select" id="upload-target-folder" style="max-width:240px;padding:6px 10px;">
+                    <option value="">不分类（放书架根目录）</option>
+                    ${collections.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('')}
+                  </select>
+                </div>
+              `
+              : ''
+          }
           <div class="dropzone" id="epub-dropzone">
             <input type="file" id="epub-file-input" accept=".epub,.txt,application/epub+zip,text/plain" multiple />
             <div class="dropzone-icon">
@@ -84,6 +100,9 @@ export function renderUploadView(root) {
   const progressFill = root.querySelector('#parse-fill');
   const progressMsg = root.querySelector('#parse-msg');
   const previewSlot = root.querySelector('#import-preview-slot');
+  root.querySelector('#upload-target-folder')?.addEventListener('change', (e) => {
+    targetFolderId = e.target.value || '';
+  });
 
   const setProgress = (pct, msg) => {
     progressBox.classList.remove('hidden');
@@ -136,6 +155,7 @@ export function renderUploadView(root) {
     const doSave = async (goPractice) => {
       try {
         await saveFullBook(parsed);
+        if (targetFolderId) await assignBooksToCollection(book.id, targetFolderId);
         window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: book.id } }));
         showToast(`《${book.title}》已加入本地书架`, 'success');
         if (goPractice) {
@@ -312,6 +332,7 @@ export function renderUploadView(root) {
 
           const existingProg = await getProgress(parsed.book.id);
           await saveFullBook(parsed);
+          if (targetFolderId) await assignBooksToCollection(parsed.book.id, targetFolderId);
           window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
 
           it.status = 'done';

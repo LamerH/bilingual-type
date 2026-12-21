@@ -136,7 +136,7 @@ async function renderRoute() {
       await renderStatsView(root);
     } else if (page === 'upload') {
       setActiveNav('upload');
-      renderUploadView(root);
+      await renderUploadView(root);
     } else if (page === 'settings') {
       setActiveNav('settings');
       await renderSettingsView(root);

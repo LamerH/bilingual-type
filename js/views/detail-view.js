@@ -2,6 +2,7 @@
  * Book Detail & Chapters View (inspired by Entertrained Screenshot 1).
  */
 
+import { getBookCollection, openMoveBookModal } from '../collections.js';
 import { deleteBook, getAssetUrl, getBook, getBookChapters, getProgress, saveProgress } from '../db.js';
 import { store } from '../store.js';
 import {
@@ -42,10 +43,11 @@ export async function renderDetailView(root, bookId) {
     return;
   }
 
-  const [chapters, prog, coverUrl] = await Promise.all([
+  const [chapters, prog, coverUrl, bookCol] = await Promise.all([
     getBookChapters(bookId),
     getProgress(bookId),
     book.coverAssetId ? getAssetUrl(book.coverAssetId) : Promise.resolve(null),
+    getBookCollection(bookId),
   ]);
 
   const wpp = store.settings.wordsPerPage || 280;
@@ -138,6 +140,11 @@ export async function renderDetailView(root, bookId) {
 
           <div class="detail-badges">
             ${
+              bookCol
+                ? `<span class="badge"><span class="col-dot" style="background:${escapeHtml(bookCol.color || '#2dd4bf')};"></span> ${escapeHtml(bookCol.name)}</span>`
+                : ''
+            }
+            ${
               book.isBilingual
                 ? `<span class="badge badge-accent">${escapeHtml(langLabel(book.language))} ↔ ${escapeHtml(langLabel(book.transLanguage))} · ${escapeHtml(formatLabel(book.bilingualFormat))}</span>`
                 : `<span class="badge badge-blue">${escapeHtml(langLabel(book.language))} 单语</span>`
@@ -152,6 +159,7 @@ export async function renderDetailView(root, bookId) {
           <p class="detail-desc" style="white-space:pre-line;">${escapeHtml(cleanDescription(book.description) || '点击 START 或下方任意章节，即可进入专注打字与双语对照阅读工作台。')}</p>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" id="btn-move-book">📁 ${bookCol ? `合集：${escapeHtml(bookCol.name)}` : '归类到文件夹'}</button>
             ${hasStarted ? `<button type="button" class="btn btn-sm" id="btn-reset-progress">重置本书进度</button>` : ''}
             <button type="button" class="btn btn-sm btn-danger" id="btn-delete-book">从书架移除</button>
           </div>
@@ -171,6 +179,10 @@ export async function renderDetailView(root, bookId) {
     };
     row.addEventListener('click', go);
     row.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+  });
+
+  root.querySelector('#btn-move-book')?.addEventListener('click', () => {
+    openMoveBookModal(book, { onMoved: () => renderDetailView(root, bookId) });
   });
 
   root.querySelector('#btn-reset-progress')?.addEventListener('click', async () => {

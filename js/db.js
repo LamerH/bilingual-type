@@ -482,6 +482,47 @@ export async function clearDictCache() {
 
 // ---------- Smart Multi-Device Merge Engine ----------
 
+export function mergeCollectionsStates(localRaw, remoteRaw) {
+  const local = localRaw && typeof localRaw === 'object' ? localRaw : { items: [], deleted: {} };
+  const remote = remoteRaw && typeof remoteRaw === 'object' ? remoteRaw : { items: [], deleted: {} };
+
+  const mergedDeleted = { ...(local.deleted || {}) };
+  for (const [id, ts] of Object.entries(remote.deleted || {})) {
+    mergedDeleted[id] = Math.max(mergedDeleted[id] || 0, Number(ts) || 0);
+  }
+
+  const byId = new Map();
+  for (const c of local.items || []) {
+    if (c?.id) byId.set(c.id, { ...c, bookIds: [...(c.bookIds || [])] });
+  }
+  for (const rc of remote.items || []) {
+    if (!rc?.id) continue;
+    const delTs = mergedDeleted[rc.id] || 0;
+    const rTs = rc.updatedAt || rc.createdAt || 0;
+    if (delTs > rTs) continue;
+    const lc = byId.get(rc.id);
+    if (!lc) {
+      byId.set(rc.id, { ...rc, bookIds: [...(rc.bookIds || [])] });
+    } else {
+      const lTs = lc.updatedAt || lc.createdAt || 0;
+      const newer = rTs >= lTs ? rc : lc;
+      byId.set(rc.id, {
+        ...newer,
+        bookIds: [...new Set(newer.bookIds || [])],
+        updatedAt: Math.max(lTs, rTs),
+      });
+    }
+  }
+
+  for (const [id, c] of [...byId.entries()]) {
+    const delTs = mergedDeleted[id] || 0;
+    if (delTs > (c.updatedAt || c.createdAt || 0)) byId.delete(id);
+  }
+
+  const items = [...byId.values()].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  return { items, deleted: mergedDeleted };
+}
+
 export function mergeProgressRecords(local, remote) {
   if (!local) return remote || null;
   if (!remote) return local;
@@ -530,13 +571,14 @@ export function mergeProgressRecords(local, remote) {
  * Includes small pasted/text books inline (<120KB) + lightweight catalog metadata for large EPUBs.
  */
 export async function exportLearningBackup(settings) {
-  const [books, progress, vocab, sessions, catalog, deletedVocab] = await Promise.all([
+  const [books, progress, vocab, sessions, catalog, deletedVocab, collections] = await Promise.all([
     getAllBooks(),
     getAll('progress'),
     getAll('vocab'),
     getAll('sessions'),
     getAll('catalog'),
     getDeletedVocabMap(),
+    getMeta('collections'),
   ]);
 
   // Keep catalog up-to-date with all local non-demo books
@@ -562,6 +604,7 @@ export async function exportLearningBackup(settings) {
     deletedVocab,
     sessions,
     catalog: [...catalogMap.values()],
+    collections: collections || { items: [], deleted: {} },
     inlineBooks,
   };
 }
@@ -574,12 +617,13 @@ export async function importLearningBackup(payload) {
     throw new Error('无效的 BilingualType 存档文件');
   }
 
-  const [localProgressList, localVocabList, localDeleted, localCatalogList, localBooks] = await Promise.all([
+  const [localProgressList, localVocabList, localDeleted, localCatalogList, localBooks, localCollections] = await Promise.all([
     getAll('progress'),
     getAll('vocab'),
     getDeletedVocabMap(),
     getAll('catalog'),
     getAllBooks(),
+    getMeta('collections'),
   ]);
 
   // 1. Merge deletedVocab tombstones
@@ -633,6 +677,11 @@ export async function importLearningBackup(payload) {
     }
   }
 
+  // 4b. Merge folder / series collections (with soft-delete tombstones)
+  const mergedCollections = payload.collections
+    ? mergeCollectionsStates(localCollections, payload.collections)
+    : (localCollections || { items: [], deleted: {} });
+
   const db = await openDB();
   const tx = db.transaction(['progress', 'vocab', 'sessions', 'catalog', 'meta'], 'readwrite');
   for (const p of mergedProgress) tx.objectStore('progress').put(p);
@@ -643,6 +692,7 @@ export async function importLearningBackup(payload) {
   }
   for (const c of catalogMap.values()) tx.objectStore('catalog').put(c);
   tx.objectStore('meta').put({ key: 'deletedVocab', value: mergedDeleted, updatedAt: Date.now() });
+  tx.objectStore('meta').put({ key: 'collections', value: mergedCollections, updatedAt: Date.now() });
   await txDone(tx);
 
   // 5. Restore inline small pasted books if not already present locally
@@ -660,6 +710,7 @@ export async function importLearningBackup(payload) {
     vocabCount: vocabByNorm.size,
     sessionsCount: (payload.sessions || []).length,
     catalogCount: catalogMap.size,
+    collectionsCount: (mergedCollections.items || []).length,
     inlineRestored,
   };
 }
