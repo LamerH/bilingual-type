@@ -12,7 +12,29 @@ import { detectLanguage, extractDocumentBlocks } from './bilingual.js';
 import { computeBookFingerprint } from '../sync/fingerprint.js';
 import { countWords, paginateParagraphs } from '../utils.js';
 
-const SKIP_FILE_RE = /(^|\/)(toc|nav|copyright|colophon|cover|titlepage|newsletter|caution|bookwalker|ad|advertisement)[^/]*\.x?html?$/i;
+const SKIP_FILE_RE = /(^|\/)(toc|nav|copyright|colophon|cover|titlepage|title_page|newsletter|caution|bookwalker|advertisement)([^a-z/][^/]*)?\.(x?html?|xml)$/i;
+
+function stripHtmlToPlainText(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/[<>]|&[a-z#0-9]+;/i.test(s)) return s;
+  try {
+    const withBreaks = s
+      .replace(/<\s*br\s*\/?>/gi, '\n')
+      .replace(/<\/\s*(p|div|li|h[1-6])\s*>/gi, '\n');
+    const doc = new DOMParser().parseFromString(withBreaks, 'text/html');
+    const text = (doc.body?.textContent || '')
+      .replace(/\u00a0/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n[ \t]+/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .replace(/[ \t]{2,}/g, ' ')
+      .trim();
+    return text || s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  } catch {
+    return s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+}
 
 function posixDirname(p) {
   const idx = p.lastIndexOf('/');
@@ -62,10 +84,10 @@ function readMetadata(opfDoc, opfDir, files, manifestById) {
     const els = [...opfDoc.getElementsByTagNameNS('*', local)];
     return els.map((e) => (e.textContent || '').trim()).filter(Boolean);
   };
-  const title = getDC('title')[0] || 'Untitled Book';
-  const author = getDC('creator').join(' & ') || 'Unknown Author';
+  const title = stripHtmlToPlainText(getDC('title')[0] || 'Untitled Book');
+  const author = stripHtmlToPlainText(getDC('creator').join(' & ') || 'Unknown Author');
   const language = getDC('language')[0] || '';
-  const description = getDC('description')[0] || '';
+  const description = stripHtmlToPlainText(getDC('description')[0] || '');
   const dateRaw = getDC('date')[0] || '';
   const yearMatch = dateRaw.match(/\b(19|20)\d{2}\b/);
   const year = yearMatch ? yearMatch[0] : '';
@@ -167,7 +189,12 @@ function readToc(opfDoc, opfDir, files) {
         try {
           const doc = parseXhtml(files.get(npath));
           const ndir = posixDirname(npath);
-          const links = [...doc.getElementsByTagName('a')];
+          const navs = [...doc.getElementsByTagName('nav')];
+          const tocNav =
+            navs.find((n) =>
+              ((n.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type') || n.getAttribute('epub:type') || '').toLowerCase().split(/\s+/).includes('toc'))
+            ) || navs[0] || doc;
+          const links = [...tocNav.getElementsByTagName('a')];
           for (const a of links) {
             const rawHref = (a.getAttribute('href') || '').split('#')[0];
             const label = (a.textContent || '').replace(/\s+/g, ' ').trim();
@@ -243,7 +270,12 @@ export async function parseEpubFile(arrayBuffer, { fileName = 'book.epub', words
     const entry = manifestById.get(ref.getAttribute('idref'));
     if (entry && entry.href) {
       const full = posixJoin(opfDir, decodeURIComponent(entry.href));
-      if (files.has(full) && /\.(xhtml|html|htm)$/i.test(full)) {
+      const mt = (entry.mediaType || '').toLowerCase();
+      const isHtmlDoc =
+        mt.includes('xhtml') ||
+        mt.includes('html') ||
+        /\.(xhtml|html|htm|xml)$/i.test(full);
+      if (files.has(full) && isHtmlDoc) {
         spinePaths.push(full);
       }
     }

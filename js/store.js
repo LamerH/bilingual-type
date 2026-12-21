@@ -5,7 +5,7 @@
 
 const SETTINGS_KEY = 'bilingualtype_settings_v1';
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.1.1';
 
 export const THEMES = [
   { id: 'midnight', name: 'Midnight Slate', desc: '深邃夜读 · 默认', bg: '#12151e', surface: '#202536', accent: '#2dd4bf', text: '#c8d3ea' },

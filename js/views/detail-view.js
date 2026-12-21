@@ -14,6 +14,19 @@ import {
   showToast,
 } from '../utils.js';
 
+function cleanDescription(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (!/[<>]|&[a-z#0-9]+;/i.test(s)) return s;
+  try {
+    const withBreaks = s.replace(/<\s*br\s*\/?>/gi, '\n').replace(/<\/\s*(p|div)\s*>/gi, '\n');
+    const doc = new DOMParser().parseFromString(withBreaks, 'text/html');
+    return (doc.body?.textContent || '').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
+  } catch {
+    return s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+}
+
 export async function renderDetailView(root, bookId) {
   const book = await getBook(bookId);
   if (!book) {
@@ -131,7 +144,7 @@ export async function renderDetailView(root, bookId) {
             ${book.isBilingual && book.translatedRatio ? `<span class="badge badge-success">译文覆盖 ${book.translatedRatio}%</span>` : ''}
           </div>
 
-          <p class="detail-desc">${escapeHtml(book.description || '点击 START 或下方任意章节，即可进入专注打字与双语对照阅读工作台。')}</p>
+          <p class="detail-desc" style="white-space:pre-line;">${escapeHtml(cleanDescription(book.description) || '点击 START 或下方任意章节，即可进入专注打字与双语对照阅读工作台。')}</p>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             ${hasStarted ? `<button type="button" class="btn btn-sm" id="btn-reset-progress">重置本书进度</button>` : ''}
