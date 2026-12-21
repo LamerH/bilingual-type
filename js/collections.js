@@ -224,7 +224,7 @@ export function openCollectionEditorModal({ collection = null, books = [], onSav
     <div style="display:flex;flex-direction:column;gap:14px;">
       <div>
         <label style="display:block;font-size:12.5px;color:var(--text-muted);margin-bottom:6px;">文件夹 / 系列名称</label>
-        <input type="text" class="input" id="col-name-inp" value="${escapeHtml(collection?.name || '')}" placeholder="例如：隔壁的天使 / 纽伯瑞英语名著 / 日轻双语" maxlength="40" />
+        <input type="text" class="input" id="col-name-inp" value="${escapeHtml(collection?.name || '')}" placeholder="例如：英文合集" maxlength="40" />
       </div>
 
       <div>
