@@ -1,0 +1,9 @@
+{
+  "name": "BilingualType — 外语与双语轻小说打字阅读器",
+  "short_name": "BilingualType",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#12151e",
+  "theme_color": "#12151e",
+  "description": "纯前端零服务器的外语与双语轻小说沉浸式打字阅读学习应用"
+}

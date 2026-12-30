@@ -1,6 +1,6 @@
 /**
- * Bookshelf View (Home / Books) + Folders/Series Collections + Demo Seeding
- * + Folder Re-Auth Banner + Ghost Book 1-Click Re-link.
+ * Bookshelf View (Home / Books) + Folders/Series Collections (unified local + cloud books)
+ * + Demo Seeding + Folder Re-Auth Banner + Batch Ghost Book Re-link.
  */
 
 import {
@@ -31,7 +31,6 @@ import {
 
 const DEMO_SEEDED_KEY = 'bilingualtype_demos_seeded_v1';
 
-// Remember which folder the user was viewing across Detail -> Back navigation
 let rememberedFolder = 'all';
 
 export function setActiveBookshelfFolder(folderId) {
@@ -126,7 +125,7 @@ export async function ensureDemoBooksSeeded(force = false) {
 }
 
 function calcBookProgress(book, prog) {
-  if (!prog || !book.totalChars) return { doneChars: 0, rawPct: 0, pctInt: 0, barPct: 0, label: '未开始' };
+  if (!prog || !book.totalChars) return { doneChars: 0, hasAny: false, rawPct: 0, pctInt: 0, barPct: 0, label: '未开始' };
   let done = 0;
   const chProg = prog.chapterProgress || {};
   if (book.chaptersMeta?.length) {
@@ -138,8 +137,17 @@ function calcBookProgress(book, prog) {
       }
     }
   } else {
-    for (const cp of Object.values(chProg)) {
-      done += cp?.doneChars || 0;
+    const avgChChars = book.totalChars / Math.max(1, book.chapterCount || 1);
+    const seen = new Set();
+    for (const [idx, cp] of Object.entries(chProg)) {
+      seen.add(String(idx));
+      const cDone = cp?.doneChars || 0;
+      done += prog.completedChapters && prog.completedChapters[idx] ? Math.max(cDone, avgChChars) : cDone;
+    }
+    if (prog.completedChapters) {
+      for (const [idx, completed] of Object.entries(prog.completedChapters)) {
+        if (completed && !seen.has(String(idx))) done += avgChChars;
+      }
     }
   }
   const hasAny = done > 0 || (prog.chapterIndex || 0) > 0 || (prog.pageIndex || 0) > 0 || (prog.charIndex || 0) > 0;
@@ -159,7 +167,7 @@ function calcBookProgress(book, prog) {
       barPct = 2;
     }
   }
-  return { doneChars: done, rawPct, pctInt, barPct, label };
+  return { doneChars: done, hasAny, rawPct, pctInt, barPct, label };
 }
 
 function renderCoverHtml(book, coverUrl) {
@@ -189,9 +197,17 @@ export async function renderBooksView(root) {
 
   const booksById = new Map(books.map((b) => [b.id, b]));
   const localIds = new Set(books.map((b) => b.id));
-  const ghostBooks = catalog.filter((c) => c.bookId && !localIds.has(c.bookId) && !c.isDemo);
 
-  // Map bookId -> collection
+  // Normalize cloud-only (ghost) books so they participate natively in folders, counts, search & editing
+  const ghostBooks = catalog
+    .filter((c) => c.bookId && !localIds.has(c.bookId) && !c.isDemo)
+    .map((c) => ({ ...c, id: c.bookId, isGhost: true }));
+
+  const ghostById = new Map(ghostBooks.map((g) => [g.id, g]));
+  const anyBookById = new Map([...ghostById, ...booksById]); // local overrides ghost
+  const allManageableBooks = [...books, ...ghostBooks];
+
+  // Map bookId -> collection (covers BOTH local books AND cloud-only ghost books!)
   const bookToCol = new Map();
   for (const col of collections) {
     for (const bid of col.bookIds || []) {
@@ -199,7 +215,6 @@ export async function renderBooksView(root) {
     }
   }
 
-  // Validate remembered folder still exists
   let activeFolder = rememberedFolder;
   if (activeFolder !== 'all' && activeFolder !== 'uncategorized' && !collections.some((c) => c.id === activeFolder)) {
     activeFolder = 'all';
@@ -216,7 +231,7 @@ export async function renderBooksView(root) {
     }),
   );
 
-  // Pick most recently practiced local book for Resume Banner
+  // Most recently practiced local book for Resume Banner
   let resumeBook = null;
   let resumeProg = null;
   let latestTs = 0;
@@ -232,7 +247,7 @@ export async function renderBooksView(root) {
   let activeFilter = 'all';
   let searchQuery = '';
 
-  const renderBookCardHtml = (b) => {
+  const renderLocalBookCardHtml = (b) => {
     const prog = progressMap.get(b.id);
     const pInfo = calcBookProgress(b, prog);
     const cov = coverUrls.get(b.id);
@@ -263,28 +278,68 @@ export async function renderBooksView(root) {
     `;
   };
 
+  const renderGhostBookCardHtml = (g) => {
+    const prog = progressMap.get(g.id);
+    const pInfo = calcBookProgress(g, prog);
+    const gCol = bookToCol.get(g.id);
+    return `
+      <article class="book-card ghost-card" data-ghost-id="${escapeHtml(g.id)}" tabindex="0">
+        <button type="button" class="card-folder-btn" style="right:40px;" data-move-book="${escapeHtml(g.id)}" title="${gCol ? `所属合集：${escapeHtml(gCol.name)}（点击调整）` : '归类到文件夹'}">📁</button>
+        <button type="button" class="ghost-dismiss" data-dismiss-ghost="${escapeHtml(g.id)}" title="移除此云端记录">✕</button>
+        <div class="book-cover-stage">
+          <div class="book-3d" style="opacity:0.78;">${renderCoverHtml(g, null)}</div>
+        </div>
+        <h3 class="book-card-title" title="${escapeHtml(g.title)}">${escapeHtml(g.title)}</h3>
+        <div class="book-card-author">${escapeHtml(g.author || 'Unknown')}</div>
+        <div class="book-card-badges">
+          <span class="badge badge-warn">☁️ ${escapeHtml(pInfo.label)}</span>
+          ${gCol && activeFolder !== gCol.id ? `<span class="badge"><span class="col-dot" style="background:${escapeHtml(gCol.color || '#2dd4bf')};"></span> ${escapeHtml(gCol.name)}</span>` : ''}
+          <span class="badge">点此载入原书</span>
+        </div>
+        ${g.sourceFileName ? `<div style="font-size:11px;color:var(--text-faint);margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(g.sourceFileName)}">原文件：${escapeHtml(g.sourceFileName)}</div>` : ''}
+        <div class="progress-bar"><div class="progress-fill" style="width:${pInfo.barPct}%"></div></div>
+      </article>
+    `;
+  };
+
   const renderFolderCardHtml = (col) => {
-    const memberBooks = (col.bookIds || []).map((id) => booksById.get(id)).filter(Boolean);
-    const totalWords = memberBooks.reduce((s, b) => s + (b.totalWords || 0), 0);
-    const totalChars = memberBooks.reduce((s, b) => s + (b.totalChars || 0), 0);
+    const memberItems = (col.bookIds || []).map((id) => anyBookById.get(id)).filter(Boolean);
+    const localCnt = memberItems.filter((b) => !b.isGhost).length;
+    const ghostCnt = memberItems.length - localCnt;
+    const totalWords = memberItems.reduce((s, b) => s + (b.totalWords || 0), 0);
+    const totalChars = memberItems.reduce((s, b) => s + (b.totalChars || 0), 0);
     let doneChars = 0;
-    for (const b of memberBooks) {
-      doneChars += calcBookProgress(b, progressMap.get(b.id)).doneChars;
+    let hasAnyProgress = false;
+    for (const b of memberItems) {
+      const info = calcBookProgress(b, progressMap.get(b.id));
+      doneChars += info.doneChars;
+      if (info.hasAny) hasAnyProgress = true;
     }
     const rawPct = totalChars ? (doneChars / totalChars) * 100 : 0;
-    const label = doneChars === 0
+    const label = !hasAnyProgress
       ? '未开始'
       : rawPct >= 1
         ? `${Math.round(rawPct)}% 已完成`
         : `${rawPct < 0.1 ? '<0.1' : rawPct.toFixed(1)}% 进行中`;
-    const barPct = doneChars === 0 ? 0 : Math.max(2, Math.round(rawPct));
+    const barPct = !hasAnyProgress ? 0 : Math.max(2, Math.round(rawPct));
 
-    const previewBooks = memberBooks.slice(0, 3);
-    const stackHtml = previewBooks.length
-      ? previewBooks
-          .map((b, i) => `<div class="folder-stack-item s${i}">${renderCoverHtml(b, coverUrls.get(b.id))}</div>`)
+    // Prefer local covers first in stack preview, then cloud typographic covers
+    const sortedForPreview = [
+      ...memberItems.filter((b) => !b.isGhost),
+      ...memberItems.filter((b) => b.isGhost),
+    ].slice(0, 3);
+
+    const stackHtml = sortedForPreview.length
+      ? sortedForPreview
+          .map((b, i) => `<div class="folder-stack-item s${i}" style="${b.isGhost ? 'opacity:0.78;' : ''}">${renderCoverHtml(b, b.isGhost ? null : coverUrls.get(b.id))}</div>`)
           .join('')
       : `<div class="folder-empty-cover"><span style="font-size:26px;">📁</span><span>空合集</span></div>`;
+
+    const subText = ghostCnt > 0 && localCnt === 0
+      ? `系列合集 · ${ghostCnt} 本云端待载入`
+      : ghostCnt > 0
+        ? `系列合集 · ${localCnt} 本地 / ${ghostCnt} 云端`
+        : `系列合集 · 共 ${memberItems.length} 本书`;
 
     return `
       <article class="book-card folder-card" data-open-folder="${escapeHtml(col.id)}" style="border-top-color:${escapeHtml(col.color || '#2dd4bf')};" tabindex="0">
@@ -293,9 +348,10 @@ export async function renderBooksView(root) {
         <h3 class="book-card-title" title="${escapeHtml(col.name)}">
           <span class="col-dot" style="background:${escapeHtml(col.color || '#2dd4bf')};margin-right:6px;vertical-align:middle;"></span>${escapeHtml(col.name)}
         </h3>
-        <div class="book-card-author">系列合集 · 共 ${memberBooks.length} 本书</div>
+        <div class="book-card-author">${escapeHtml(subText)}</div>
         <div class="book-card-badges">
           <span class="badge badge-accent">📁 文件夹</span>
+          ${ghostCnt > 0 ? `<span class="badge badge-warn">☁️ ${ghostCnt} 待载入</span>` : ''}
           ${totalWords ? `<span class="badge">约 ${totalWords.toLocaleString()} 词</span>` : ''}
         </div>
         <div class="progress-bar"><div class="progress-fill" style="width:${barPct}%"></div></div>
@@ -322,25 +378,48 @@ export async function renderBooksView(root) {
       return true;
     };
 
-    const uncategorizedBooks = books.filter((b) => !bookToCol.has(b.id));
+    const uncategorizedLocal = books.filter((b) => !bookToCol.has(b.id));
+    const uncategorizedGhost = ghostBooks.filter((g) => !bookToCol.has(g.id));
+    const totalUncatCount = uncategorizedLocal.length + uncategorizedGhost.length;
+    const totalAllCount = books.length + ghostBooks.length;
+
     const currentCol = collections.find((c) => c.id === activeFolder) || null;
     const isGroupedRoot = activeFolder === 'all' && collections.length > 0 && activeFilter === 'all' && !searchQuery;
 
     let gridHtml = '';
+    let currentColGhostCount = 0;
+
     if (isGroupedRoot) {
       const folderCards = collections.map(renderFolderCardHtml).join('');
-      const rootBookCards = uncategorizedBooks.map(renderBookCardHtml).join('');
+      const rootBookCards = uncategorizedLocal.map(renderLocalBookCardHtml).join('');
       gridHtml = folderCards + rootBookCards;
     } else if (currentCol) {
-      const memberBooks = (currentCol.bookIds || [])
-        .map((id) => booksById.get(id))
+      const members = (currentCol.bookIds || [])
+        .map((id) => anyBookById.get(id))
         .filter((b) => b && matchesFilters(b));
-      gridHtml = memberBooks.map(renderBookCardHtml).join('');
+      const localMembers = members.filter((b) => !b.isGhost);
+      const ghostMembers = members.filter((b) => b.isGhost);
+      currentColGhostCount = ghostMembers.length;
+      gridHtml =
+        localMembers.map(renderLocalBookCardHtml).join('') +
+        ghostMembers.map(renderGhostBookCardHtml).join('');
     } else if (activeFolder === 'uncategorized') {
-      gridHtml = uncategorizedBooks.filter(matchesFilters).map(renderBookCardHtml).join('');
+      gridHtml =
+        uncategorizedLocal.filter(matchesFilters).map(renderLocalBookCardHtml).join('') +
+        uncategorizedGhost.filter(matchesFilters).map(renderGhostBookCardHtml).join('');
     } else {
-      gridHtml = books.filter(matchesFilters).map(renderBookCardHtml).join('');
+      // Filtered/searched across entire shelf (local + cloud)
+      gridHtml =
+        books.filter(matchesFilters).map(renderLocalBookCardHtml).join('') +
+        ghostBooks.filter(matchesFilters).map(renderGhostBookCardHtml).join('');
     }
+
+    // Bottom cloud section: ONLY show uncategorized ghost books on grouped root (categorized ones live inside their folders!)
+    const bottomGhostList = isGroupedRoot
+      ? uncategorizedGhost
+      : activeFolder === 'all' && collections.length === 0 && activeFilter === 'all' && !searchQuery
+        ? ghostBooks
+        : [];
 
     const folderBannerHtml =
       store.runtime.folderStatus === 'needs-auth'
@@ -357,8 +436,26 @@ export async function renderBooksView(root) {
         `
         : '';
 
+    const evictionRecoveryBannerHtml =
+      books.length === 0 && ghostBooks.length > 0
+        ? `
+          <div class="auth-banner subtle">
+            <div>
+              <strong>☁️ 检测到本地浏览器缓存曾被清理，云端已完整保留你的 ${ghostBooks.length} 本书记录、进度、生词与 ${collections.length} 个文件夹</strong>
+              <div style="font-size:12.5px;color:var(--text-muted);margin-top:3px;">
+                点击右侧「批量载入原书」一次多选你的 .epub 文件（或从本地镜像目录/.btbackup.zip 恢复），所有书会自动归回原文件夹并续接进度。建议将本站加入书签（Ctrl+D）或安装为桌面应用以降低浏览器清理缓存的概率。
+              </div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;flex-shrink:0;">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-batch-relink-banner">📥 批量载入原书 (.epub)</button>
+              <a href="#/settings" class="btn btn-sm">📂 从目录/ZIP 恢复</a>
+            </div>
+          </div>
+        `
+        : '';
+
     const backupReminderHtml =
-      !folderBannerHtml && store.runtime.needsBackupReminder
+      !folderBannerHtml && !evictionRecoveryBannerHtml && store.runtime.needsBackupReminder
         ? `
           <div class="auth-banner subtle">
             <div style="font-size:13px;color:var(--text-muted);">
@@ -402,15 +499,17 @@ export async function renderBooksView(root) {
     const folderBarHtml = `
       <div class="folder-bar">
         <div class="folder-pills" id="folder-pills">
-          <button type="button" class="pill ${activeFolder === 'all' ? 'active' : ''}" data-folder="all">📚 全部书架 (${books.length})</button>
+          <button type="button" class="pill ${activeFolder === 'all' ? 'active' : ''}" data-folder="all">
+            📚 全部书架 (${totalAllCount}${ghostBooks.length && books.length ? ` · ${ghostBooks.length}云` : ''})
+          </button>
           ${
             collections.length > 0
-              ? `<button type="button" class="pill ${activeFolder === 'uncategorized' ? 'active' : ''}" data-folder="uncategorized">未分类 (${uncategorizedBooks.length})</button>`
+              ? `<button type="button" class="pill ${activeFolder === 'uncategorized' ? 'active' : ''}" data-folder="uncategorized">未分类 (${totalUncatCount})</button>`
               : ''
           }
           ${collections
             .map((c) => {
-              const cnt = (c.bookIds || []).filter((id) => booksById.has(id)).length;
+              const cnt = (c.bookIds || []).filter((id) => anyBookById.has(id)).length;
               return `
                 <button type="button" class="pill ${activeFolder === c.id ? 'active' : ''}" data-folder="${escapeHtml(c.id)}" style="display:inline-flex;align-items:center;gap:6px;">
                   <span class="col-dot" style="background:${escapeHtml(c.color || '#2dd4bf')};"></span>
@@ -434,47 +533,27 @@ export async function renderBooksView(root) {
               ${escapeHtml(currentCol.name)}
             </span>
           </div>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            ${currentColGhostCount > 0 ? `<button type="button" class="btn btn-sm" id="btn-batch-relink-folder">📥 批量载入本合集原书 (${currentColGhostCount})</button>` : ''}
             <button type="button" class="btn btn-sm btn-primary" id="btn-manage-cur-folder">管理合集书籍 / 重命名</button>
           </div>
         </div>
       `
       : '';
 
-    const ghostHtml = ghostBooks.length && activeFolder === 'all'
+    const bottomGhostHtml = bottomGhostList.length
       ? `
         <section style="margin-top:34px;">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;">
-            <h2 class="section-label" style="margin:0;">☁️ 云端书架记录 · 待载入本地原文件 (${ghostBooks.length})</h2>
-            <span style="font-size:12px;color:var(--text-muted);">点击任意书籍选择原 .epub 文件，指纹匹配后自动续接全部进度与生词</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+            <div>
+              <h2 class="section-label" style="margin:0;">☁️ ${collections.length ? '未分类云端书架记录' : '云端书架记录'} · 待载入本地原文件 (${bottomGhostList.length})</h2>
+              <span style="font-size:12px;color:var(--text-muted);">已归类至文件夹的云端书会直接展示在对应合集内部；点右侧按钮可一次多选批量恢复</span>
+            </div>
+            <button type="button" class="btn btn-sm" id="btn-batch-relink-bottom">📥 批量载入本地原书 (.epub)</button>
           </div>
           <div class="books-grid">
-            ${ghostBooks
-              .map((g) => {
-                const prog = progressMap.get(g.bookId);
-                const pInfo = calcBookProgress(g, prog);
-                const gCol = bookToCol.get(g.bookId);
-                return `
-                  <article class="book-card ghost-card" data-ghost-id="${escapeHtml(g.bookId)}" tabindex="0">
-                    <button type="button" class="ghost-dismiss" data-dismiss-ghost="${escapeHtml(g.bookId)}" title="移除此云端记录">✕</button>
-                    <div class="book-cover-stage">
-                      <div class="book-3d" style="opacity:0.78;">${renderCoverHtml(g, null)}</div>
-                    </div>
-                    <h3 class="book-card-title" title="${escapeHtml(g.title)}">${escapeHtml(g.title)}</h3>
-                    <div class="book-card-author">${escapeHtml(g.author || 'Unknown')}</div>
-                    <div class="book-card-badges">
-                      <span class="badge badge-warn">☁️ ${escapeHtml(pInfo.label)}</span>
-                      ${gCol ? `<span class="badge"><span class="col-dot" style="background:${escapeHtml(gCol.color || '#2dd4bf')};"></span> ${escapeHtml(gCol.name)}</span>` : ''}
-                      <span class="badge">点此载入原书</span>
-                    </div>
-                    ${g.sourceFileName ? `<div style="font-size:11px;color:var(--text-faint);margin-bottom:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(g.sourceFileName)}">原文件：${escapeHtml(g.sourceFileName)}</div>` : ''}
-                    <div class="progress-bar"><div class="progress-fill" style="width:${pInfo.barPct}%"></div></div>
-                  </article>
-                `;
-              })
-              .join('')}
+            ${bottomGhostList.map(renderGhostBookCardHtml).join('')}
           </div>
-          <input type="file" id="ghost-relink-input" accept=".epub,application/epub+zip" class="hidden" />
         </section>
       `
       : '';
@@ -482,6 +561,7 @@ export async function renderBooksView(root) {
     root.innerHTML = `
       <div class="container">
         ${folderBannerHtml}
+        ${evictionRecoveryBannerHtml}
         ${backupReminderHtml}
 
         <div class="page-header">
@@ -524,7 +604,10 @@ export async function renderBooksView(root) {
           }
         </section>
 
-        ${ghostHtml}
+        ${bottomGhostHtml}
+
+        <!-- Shared multi-file picker for 1-click single OR batch cloud-book re-linking -->
+        <input type="file" id="ghost-relink-input" accept=".epub,application/epub+zip" multiple class="hidden" />
       </div>
     `;
 
@@ -556,7 +639,7 @@ export async function renderBooksView(root) {
 
     root.querySelector('#btn-new-folder')?.addEventListener('click', () => {
       openCollectionEditorModal({
-        books,
+        books: allManageableBooks,
         onSaved: (created) => {
           if (created?.id) rememberedFolder = created.id;
           renderBooksView(root);
@@ -574,7 +657,7 @@ export async function renderBooksView(root) {
       if (!currentCol) return;
       openCollectionEditorModal({
         collection: currentCol,
-        books,
+        books: allManageableBooks,
         onSaved: (saved) => {
           if (!saved) rememberedFolder = 'all';
           renderBooksView(root);
@@ -602,17 +685,17 @@ export async function renderBooksView(root) {
         if (!target) return;
         openCollectionEditorModal({
           collection: target,
-          books,
+          books: allManageableBooks,
           onSaved: () => renderBooksView(root),
         });
       });
     });
 
-    // Move book quick button on book cards
+    // Move book quick button (works on BOTH local books AND cloud ghost books!)
     root.querySelectorAll('[data-move-book]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        const b = booksById.get(btn.dataset.moveBook);
+        const b = anyBookById.get(btn.dataset.moveBook);
         if (b) {
           openMoveBookModal(b, { onMoved: () => renderBooksView(root) });
         }
@@ -640,16 +723,28 @@ export async function renderBooksView(root) {
       });
     }
 
-    // Book cards click
+    // Local book cards click
     root.querySelectorAll('.book-card[data-book-id]').forEach((card) => {
       const go = () => { location.hash = `#/book/${encodeURIComponent(card.dataset.bookId)}`; };
       card.addEventListener('click', go);
       card.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
     });
 
-    // Ghost card 1-click re-link flow
+    // Ghost card single OR batch re-link flow
     const relinkInput = root.querySelector('#ghost-relink-input');
     let targetGhostId = null;
+
+    const openRelinkPicker = (ghostId = null) => {
+      targetGhostId = ghostId;
+      if (relinkInput) {
+        relinkInput.value = '';
+        relinkInput.click();
+      }
+    };
+
+    root.querySelector('#btn-batch-relink-banner')?.addEventListener('click', () => openRelinkPicker(null));
+    root.querySelector('#btn-batch-relink-folder')?.addEventListener('click', () => openRelinkPicker(null));
+    root.querySelector('#btn-batch-relink-bottom')?.addEventListener('click', () => openRelinkPicker(null));
 
     root.querySelectorAll('.ghost-dismiss').forEach((btn) => {
       btn.addEventListener('click', async (e) => {
@@ -661,38 +756,61 @@ export async function renderBooksView(root) {
     });
 
     root.querySelectorAll('.ghost-card').forEach((card) => {
-      card.addEventListener('click', () => {
-        targetGhostId = card.dataset.ghostId;
-        if (relinkInput) {
-          relinkInput.value = '';
-          relinkInput.click();
-        }
-      });
+      card.addEventListener('click', () => openRelinkPicker(card.dataset.ghostId));
     });
 
     relinkInput?.addEventListener('change', async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      try {
-        showToast(`正在解析并匹配《${file.name}》…`, 'info', 2000);
-        const buf = await file.arrayBuffer();
-        const parsed = await parseEpubFile(buf, {
-          fileName: file.name,
-          wordsPerPage: store.settings.wordsPerPage || 280,
-        });
-        await saveFullBook(parsed);
-        window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
+      const files = [...(e.target.files || [])];
+      if (!files.length) return;
+      const wpp = store.settings.wordsPerPage || 280;
 
-        const matched = parsed.book.id === targetGhostId;
-        if (matched) {
-          showToast(`指纹匹配成功！已自动恢复《${parsed.book.title}》的全部进度`, 'success', 3400);
-        } else {
-          showToast(`已导入《${parsed.book.title}》（若与云端记录不一致，已作为新书上架）`, 'info', 3400);
+      if (files.length === 1) {
+        const file = files[0];
+        try {
+          showToast(`正在解析并匹配《${file.name}》…`, 'info', 2000);
+          const buf = await file.arrayBuffer();
+          const parsed = await parseEpubFile(buf, { fileName: file.name, wordsPerPage: wpp });
+          await saveFullBook(parsed);
+          window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
+
+          const matched = targetGhostId ? parsed.book.id === targetGhostId : ghostById.has(parsed.book.id);
+          if (matched) {
+            showToast(`指纹匹配成功！已自动恢复《${parsed.book.title}》的进度与原文件夹归属`, 'success', 3400);
+          } else {
+            showToast(`已导入《${parsed.book.title}》`, 'info', 3000);
+          }
+          location.hash = `#/book/${encodeURIComponent(parsed.book.id)}`;
+        } catch (err) {
+          showToast(`载入失败：${err.message}`, 'error', 4000);
         }
-        location.hash = `#/book/${encodeURIComponent(parsed.book.id)}`;
-      } catch (err) {
-        showToast(`载入失败：${err.message}`, 'error', 4000);
+        return;
       }
+
+      // Batch re-link multiple EPUBs sequentially!
+      let ok = 0;
+      let matchedCnt = 0;
+      let fail = 0;
+      showToast(`开始批量恢复 ${files.length} 本本地原书，请稍候…`, 'info', 2600);
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        try {
+          const buf = await file.arrayBuffer();
+          const parsed = await parseEpubFile(buf, { fileName: file.name, wordsPerPage: wpp });
+          if (ghostById.has(parsed.book.id)) matchedCnt++;
+          await saveFullBook(parsed);
+          window.dispatchEvent(new CustomEvent('bt-data-changed', { detail: { kind: 'book-added', bookId: parsed.book.id } }));
+          ok++;
+        } catch (err) {
+          console.warn(`Batch relink failed for ${file.name}:`, err);
+          fail++;
+        }
+      }
+      showToast(
+        `批量载入完成：成功 ${ok} 本（其中 ${matchedCnt} 本自动续接云端进度与文件夹）${fail ? `，失败 ${fail} 本` : ''}`,
+        fail && !ok ? 'error' : 'success',
+        4500,
+      );
+      renderBooksView(root);
     });
   };
 

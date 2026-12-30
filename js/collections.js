@@ -212,8 +212,8 @@ export function openCollectionEditorModal({ collection = null, books = [], onSav
           (b) => `
             <label class="col-book-pick">
               <input type="checkbox" value="${escapeHtml(b.id)}" ${selectedIds.has(b.id) ? 'checked' : ''} />
-              <span class="col-book-pick-title">${escapeHtml(b.title)}</span>
-              <span class="col-book-pick-sub">${escapeHtml(b.author || '')}</span>
+              <span class="col-book-pick-title">${b.isGhost ? '☁️ ' : ''}${escapeHtml(b.title)}</span>
+              <span class="col-book-pick-sub">${b.isGhost ? '云端待载入' : escapeHtml(b.author || '')}</span>
             </label>
           `,
         )
